@@ -42,6 +42,23 @@ class JsonMapperDocblockTypeTest extends TestCase
         }
     }
 
+    public function testGenericClassArrayKeepsStringKeys(): void
+    {
+        $mapper = new JsonMapper();
+        $mapper->bEnforceMapType = false;
+        $mapper->bStrictNullTypes = false;
+
+        $dto = $mapper->simpleMap([
+            'w' => ['k1' => ['city' => 'A'], 'abc' => ['city' => 'B']],
+        ], new DocblockTypeHolder());
+
+        // 键保留是映射契约：元素转换成对象，但字符串键原样写回，不做重排
+        $this->assertSame(['k1', 'abc'], array_keys($dto->w));
+        $this->assertInstanceOf(DocblockTypeItem::class, $dto->w['k1']);
+        $this->assertSame('A', $dto->w['k1']->city);
+        $this->assertSame('B', $dto->w['abc']->city);
+    }
+
     public function testUnsupportedUnionDocblockFallsBackToDeclaredArrayType(): void
     {
         $mapper = new JsonMapper();
