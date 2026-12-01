@@ -550,20 +550,52 @@ return [
 
 ### 手动映射
 
-脱离 HTTP 请求场景时，可直接使用 `Mapper` 静态门面。普通映射由 JsonMapper 的类级字段计划驱动；HTTP `#[Valid]` 请求先按外部 primaryKey 直接验证原始输入，再由同一字段计划完成 DTO 映射：
+脱离 HTTP 请求场景时，可直接使用 `Hyperf\DTO\Mapper` 静态门面。普通映射由 JsonMapper 的类级字段计划驱动；HTTP `#[Valid]` 请求先按外部 primaryKey 直接验证原始输入，再由同一字段计划完成 DTO 映射。
+
+#### Mapper::map
+
+`Mapper::map(mixed $data, object $object): object` 把数组或对象映射到**已实例化**的 DTO，返回同一个对象实例：
 
 ```php
 use Hyperf\DTO\Mapper;
 
-// 数组/对象 → DTO
-$user = Mapper::map(['name' => 'tom', 'age' => 20], new User());
+class User
+{
+    public string $name = '';
 
-// 数组 → DTO 数组
+    public int $age = 0;
+}
+
+$user = Mapper::map(['name' => 'tom', 'age' => '20'], new User());
+// $user->name === 'tom'
+// $user->age === 20（按属性类型转换，字符串入参也能转）
+```
+
+映射规则：
+
+- 输入支持数组、普通对象（读取 public 属性）和 `Traversable`（按迭代器转数组）；传入 `null` 视为空输入，字段全部保持默认值
+- 只读取 DTO 字段计划中的主键：存在 `#[JSONField]` 时用别名，否则用属性名；未声明的键直接忽略
+- 按属性类型转换：简单类型 `settype`；嵌套 DTO 递归映射；`Foo[]`（含 `@var` / `#[ArrayType]` 声明的元素类型）逐元素映射并保留原始键；BackedEnum 按值转换
+- 输入中缺失的字段不会写入，保持对象原有默认值
+- **不执行验证**：`Mapper::map()` 只负责映射，验证仅在 HTTP/RPC 的 `#[Valid]` 链路触发
+
+#### 其他映射入口
+
+```php
+// 数组 → DTO 数组（空输入直接返回 []，支持 Arrayable）
 $users = Mapper::mapArray($list, User::class);
 
-// 对象间属性复制（支持 Arrayable 模型）
-Mapper::copyProperties($model, new UserResponse());
+// 对象间属性复制（source 为 Arrayable 时先 toArray()，为 null 时返回 null）
+$response = Mapper::copyProperties($model, new UserResponse());
 ```
+
+#### 注意事项
+
+- `Mapper::map()` 内部调用 `JsonMapper::simpleMap()`；`JsonMapper::map()` 已禁用，调用会抛 `BadMethodCallException`，请统一使用 `Mapper` 门面或 `simpleMap()`
+- 第二个参数类型是 `object`，必须传已实例化的对象，不能传类名字符串
+- 输入为标量时抛 `Hyperf\DTO\Exception\DtoException`；字段写入失败（例如 `null` 写入非 nullable 属性）抛 `JsonMapper_Exception`
+- `Mapper` 使用的共享实例默认关闭了严格模式（`bEnforceMapType`、`bStrictNullTypes`、`bStrictNullTypesInArrays` 均为 `false`），因此允许数组输入、`null` 处理更宽松。需要配置 `classMap` / `classFactories` 时可通过 `Mapper::getJsonMapper()` 获取该实例；它与 HTTP/RPC 映射共享，配置对所有经 `Mapper` 的映射生效
+- 单节点输入最多 1024 个键，整棵树累计最多 65536 个键，嵌套深度最大 100，超限抛 `JsonMapper_Exception`
 
 ### 响应字段名转换
 

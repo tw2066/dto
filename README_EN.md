@@ -459,6 +459,55 @@ class RegisterRequest
 
 ## 🔧 Advanced Features
 
+### Manual Mapping
+
+Outside HTTP request handling, you can use the `Hyperf\DTO\Mapper` static facade directly. Regular mapping is driven by JsonMapper's class-level field plan; HTTP `#[Valid]` requests first validate the raw input against external primaryKeys and then map it with the same field plan.
+
+#### Mapper::map
+
+`Mapper::map(mixed $data, object $object): object` maps an array or object onto an **already instantiated** DTO and returns the same instance:
+
+```php
+use Hyperf\DTO\Mapper;
+
+class User
+{
+    public string $name = '';
+
+    public int $age = 0;
+}
+
+$user = Mapper::map(['name' => 'tom', 'age' => '20'], new User());
+// $user->name === 'tom'
+// $user->age === 20 (converted to the property type; string input works)
+```
+
+Mapping rules:
+
+- Input can be an array, a plain object (public properties are read) or a `Traversable` (converted via iterator); `null` is treated as empty input and all fields keep their default values
+- Only the primary keys in the DTO field plan are read: the `#[JSONField]` alias when present, otherwise the property name; undeclared keys are ignored
+- Values are converted to the property type: simple types via `settype`; nested DTOs are mapped recursively; `Foo[]` (including element types declared via `@var` / `#[ArrayType]`) are mapped element by element with their original keys preserved; BackedEnums are converted by value
+- Fields missing from the input are not written and keep the object's default values
+- **No validation is performed**: `Mapper::map()` only maps; validation runs only through the HTTP/RPC `#[Valid]` flow
+
+#### Other Mapping Entrypoints
+
+```php
+// Array → array of DTOs (empty input returns []; Arrayable is supported)
+$users = Mapper::mapArray($list, User::class);
+
+// Copy properties between objects (calls toArray() first when source is Arrayable; returns null when source is null)
+$response = Mapper::copyProperties($model, new UserResponse());
+```
+
+#### Notes
+
+- `Mapper::map()` internally calls `JsonMapper::simpleMap()`; `JsonMapper::map()` is disabled and throws `BadMethodCallException` when called, so use the `Mapper` facade or `simpleMap()`
+- The second parameter is typed `object`, so it must be an instantiated object; class name strings are not accepted
+- Scalar input throws `Hyperf\DTO\Exception\DtoException`; failed field writes (for example `null` assigned to a non-nullable property) throw `JsonMapper_Exception`
+- The shared instance used by `Mapper` has strict modes disabled by default (`bEnforceMapType`, `bStrictNullTypes` and `bStrictNullTypesInArrays` are all `false`), so array input is allowed and `null` handling is lenient. To configure `classMap` / `classFactories`, obtain the shared instance via `Mapper::getJsonMapper()`; it is shared with HTTP/RPC mapping, so the configuration applies to all mappings that go through `Mapper`
+- A single node may contain at most 1024 keys, the whole tree at most 65536 keys, and nesting is limited to 100 levels; exceeding these limits throws `JsonMapper_Exception`
+
 ### RPC Support
 
 In JSON-RPC services, RPC input parameters uniformly use Symfony's `NormalizerInterface::denormalize` (including nested DTOs and BackedEnums); validation is performed by `DtoValidation` reading the original array via external primaryKey. When returning PHP objects, configure `ObjectNormalizerAspect` to intercept `AbstractObjectNormalizer::denormalize` and replace default serialization with `Mapper::map()`, avoiding Symfony's full object graph traversal for responses.

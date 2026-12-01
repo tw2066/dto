@@ -17,21 +17,21 @@ class Mapper
     /**
      * Map data to an object.
      *
-     * @param mixed $json The data to map
+     * @param mixed $data The data to map
      * @param object $object The target object
      * @return object The populated object
      */
-    public static function map(mixed $json, object $object): object
+    public static function map(mixed $data, object $object): object
     {
-        return static::getJsonMapper()->simpleMap($json, $object);
+        return static::getJsonMapper()->simpleMap($data, $object);
     }
 
     /**
      * @internal DTO 数组共享同一个请求级映射预算
      */
-    public static function mapWithContext(mixed $json, object $object, MappingContext $context): object
+    public static function mapWithContext(mixed $data, object $object, MappingContext $context): object
     {
-        return static::getJsonMapper()->simpleMap($json, $object, $context);
+        return static::getJsonMapper()->simpleMap($data, $object, $context);
     }
 
     /**
@@ -55,19 +55,19 @@ class Mapper
     /**
      * Map array data to an array of objects.
      *
-     * @param mixed $json The data to map
+     * @param mixed $data The data to map
      * @param string $className The class name to instantiate
      * @return array Array of mapped objects
      */
-    public static function mapArray(mixed $json, string $className): array
+    public static function mapArray(mixed $data, string $className): array
     {
-        if (empty($json)) {
+        if (empty($data)) {
             return [];
         }
-        if ($json instanceof Arrayable) {
-            return static::getJsonMapper()->mapArray($json->toArray(), [], $className);
+        if ($data instanceof Arrayable) {
+            return static::getJsonMapper()->mapArray($data->toArray(), [], $className);
         }
-        return static::getJsonMapper()->mapArray($json, [], $className);
+        return static::getJsonMapper()->mapArray($data, [], $className);
     }
 
     /**

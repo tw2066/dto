@@ -76,15 +76,15 @@ class JsonMapper extends \JsonMapper
     /**
      * DTO 专用映射入口：每次公开调用创建独立预算，嵌套对象共享该预算。
      * 支持对象/数组输入以及类名字符串目标。
-     * @param mixed $json
+     * @param mixed $data
      * @param mixed $object
      */
-    public function simpleMap($json, $object, ?MappingContext $context = null)
+    public function simpleMap($data, $object, ?MappingContext $context = null)
     {
-        if ($this->bEnforceMapType && ! is_object($json)) {
+        if ($this->bEnforceMapType && ! is_object($data)) {
             throw new InvalidArgumentException(
                 'JsonMapper::simpleMap() requires first argument to be an object'
-                . ', ' . gettype($json) . ' given.'
+                . ', ' . gettype($data) . ' given.'
             );
         }
         if (! is_object($object) && (! is_string($object) || ! class_exists($object))) {
@@ -97,7 +97,7 @@ class JsonMapper extends \JsonMapper
         if (is_string($object)) {
             $object = $this->createInstance($object);
         }
-        return $this->mapNode($json, $object, $context ?? new MappingContext(), 0);
+        return $this->mapNode($data, $object, $context ?? new MappingContext(), 0);
     }
 
     /**
@@ -105,13 +105,13 @@ class JsonMapper extends \JsonMapper
      * 绕过整棵树的累计键数限制；各元素仍走同一套类级计划。
      */
     public function mapArray(
-        array|object $json,
+        array|object $data,
         mixed $array,
         ?string $class = null,
         string $parent_key = ''
     ): mixed {
         return $this->mapArrayInternal(
-            $json,
+            $data,
             $array,
             $class,
             $parent_key,
@@ -632,14 +632,14 @@ class JsonMapper extends \JsonMapper
      * 映射单个 DTO 节点，只按字段主键读取输入。
      */
     private function mapNode(
-        mixed $json,
+        mixed $data,
         object $object,
         MappingContext $context,
         int $depth,
     ): object {
         $className = get_class($object);
         $plan = $this->getMappingPlan($className);
-        $input = $this->inputArray($json, $className);
+        $input = $this->inputArray($data, $className);
         $context->enterNode(count($input), $className, $depth);
 
         foreach ($plan['fields'] as $index => $field) {
@@ -826,7 +826,7 @@ class JsonMapper extends \JsonMapper
      * 与公共 map 分离是为了透传请求预算，避免嵌套数组重置上下文。
      */
     private function mapArrayInternal(
-        array|object $json,
+        array|object $data,
         mixed $array,
         ?string $class,
         string $parentKey,
@@ -836,7 +836,7 @@ class JsonMapper extends \JsonMapper
         $isNullable = $this->isNullable($class);
         $class = $this->removeNullable($class);
         $originalClass = $class;
-        foreach ($json as $key => $jvalue) {
+        foreach ($data as $key => $jvalue) {
             if ($jvalue === null && ! $isNullable && $this->bStrictNullTypesInArrays) {
                 throw new JsonMapper_Exception(
                     'JSON property "' . ($parentKey !== '' ? $parentKey : '?') . '[' . $key . ']" must not be NULL'
@@ -927,19 +927,19 @@ class JsonMapper extends \JsonMapper
      * Traversable 必须走迭代器，不能使用 get_object_vars()；普通对象则只读取
      * 当前作用域可见的 public 属性，与直接 foreach 对象的输入语义一致。
      */
-    private function inputArray(mixed $json, string $className): array
+    private function inputArray(mixed $data, string $className): array
     {
-        if ($json === null) {
+        if ($data === null) {
             return [];
         }
-        if (is_array($json)) {
-            return $json;
+        if (is_array($data)) {
+            return $data;
         }
-        if ($json instanceof Traversable) {
-            return iterator_to_array($json);
+        if ($data instanceof Traversable) {
+            return iterator_to_array($data);
         }
-        if (is_object($json)) {
-            return get_object_vars($json);
+        if (is_object($data)) {
+            return get_object_vars($data);
         }
         throw new DtoException("Class: {$className} - data must be object or array");
     }
