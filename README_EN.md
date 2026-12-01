@@ -13,17 +13,20 @@ A Data Transfer Object (DTO) mapping and validation library for the [Hyperf](htt
 
 - 🚀 **Auto Mapping** - Automatically map request parameters to PHP DTO classes
 - 🎯 **Type Safety** - Leverage PHP 8.1+ type system for complete type hints
-- 🔄 **Recursive Support** - Support for arrays, nested objects, and recursive structures
-- ✅ **Data Validation** - Integrate with Hyperf validator, providing rich validation annotations
+- 🔄 **Recursive Support** - Support for arrays, nested objects, and recursive structures (maximum nesting depth 100)
+- ✅ **Data Validation** - Integrate with Hyperf validator, providing about 90 validation annotations
 - 📝 **Multiple Parameter Sources** - Support Body, Query, FormData, Header, and more
 - 🎨 **Elegant Code** - Based on PHP 8 Attributes for clean and readable code
-- 🔧 **Easy to Extend** - Support custom validation rules and type conversion
+- 🔧 **Easy to Extend** - Support custom validation rules and response field name conversion
+- 📡 **RPC Support** - Compatible with parameter validation for JSON-RPC (TCP/HTTP) services
 
 ## 📋 Requirements
 
 - PHP >= 8.1
-- Hyperf ~3.1 或 ~3.2
+- Hyperf ~3.1 or ~3.2
 - Swoole >= 5.0
+- (Optional) hyperf/validation - data validation
+- (Optional) symfony/serializer + symfony/property-access - RPC object serialization
 
 ## 📦 Installation
 
@@ -133,7 +136,7 @@ public function upload(#[RequestFormData] UploadRequest $formData)
 
 #### RequestHeader
 
-Retrieve request header information
+Retrieve request header information (at most one `RequestHeader` parameter per method):
 
 ```php
 use Hyperf\DTO\Annotation\Contracts\RequestHeader;
@@ -144,6 +147,26 @@ public function info(#[RequestHeader] HeaderRequest $headers)
     // $headers will be automatically populated with request header data
 }
 ```
+
+Header names are case-insensitive (RFC 7230); the component lowercases all header keys before mapping. Standard headers use hyphenated names (such as `X-Token` → `x-token`), which do not match camelCase property names, so declare the lowercase wire key explicitly as an alias with `#[JSONField]`:
+
+```php
+use Hyperf\DTO\Annotation\JSONField;
+
+class HeaderRequest
+{
+    #[JSONField('x-token')]
+    public string $xToken = '';
+
+    #[JSONField('x-request-id')]
+    public string $xRequestId = '';
+
+    #[JSONField('authorization')]
+    public string $authorization = '';
+}
+```
+
+Properties without an alias are matched exactly by property name; since header keys are lowercased, unaliased property names must be all lowercase (for example `xrequestid`). camelCase properties should declare the lowercase wire key explicitly as an alias. The alias is used for both validation rule keys and response output keys, keeping input and output consistent.
 
 #### Valid
 
@@ -173,7 +196,10 @@ public function update(
 }
 ```
 
-> ⚠️ **Note**: The same method cannot use both `RequestBody` and `RequestFormData` annotations
+> ⚠️ **Note**:
+> - `RequestBody`, `RequestQuery`, and `RequestFormData` are mutually exclusive on the same parameter; only one can be applied
+> - `RequestBody` and `RequestFormData` cannot be used on different parameters of the same method at the same time
+> - Violating these constraints throws `Hyperf\DTO\Exception\DtoException` during the startup scan, exposing the error early
 
 ## 📝 Complete Examples
 
@@ -303,9 +329,45 @@ class BatchRequest
      */
     public array $users;
     
-    // Use ArrayType annotation to explicitly specify type
+    // Use ArrayType annotation to explicitly specify type (takes precedence over @var)
     #[ArrayType(User::class)]
     public array $members;
+
+    // Simple types can also use the PhpType enum
+    #[ArrayType(\Hyperf\DTO\Type\PhpType::INT)]
+    public array $scores;
+}
+```
+
+#### JSON Array Request Body
+
+Declare the controller method parameter as `array` and specify the element type with a `@param` annotation to map and validate a JSON array item by item:
+
+```php
+/**
+ * @param User[] $users
+ */
+#[PostMapping(path: 'batch')]
+public function batch(#[RequestBody] #[Valid] array $users): array
+{
+    // $users is User[], each element is validated and mapped
+}
+```
+
+#### Enums
+
+PHP 8.1+ BackedEnums can be used directly as property types; mapping converts them by value automatically:
+
+```php
+enum Status: int
+{
+    case ACTIVE = 1;
+    case DISABLED = 0;
+}
+
+class UserRequest
+{
+    public Status $status; // Request value 1 is mapped to Status::ACTIVE
 }
 ```
 
@@ -327,7 +389,7 @@ class ApiRequest
 }
 ```
 
-In 4.0, `JSONField` only describes the mapping between an external alias and a PHP property; it no longer generates an input setter. Normal mapping, validation, and RPC input accept only the field's `primaryKey`: the explicit `JSONField` alias when present, otherwise the PHP property name. Property-name/alias interchange and implicit setter, case, hyphen, or underscore variants are not accepted. When a primary key and other keys are submitted together, only the primary key is read; non-primary keys are ignored without logging by default. Validation errors returned to clients still use the external alias. See [UPGRADE-4.0.md](UPGRADE-4.0.md).
+In 4.0, `JSONField` only describes the mapping between an external alias and a PHP property; it no longer generates an input setter. Normal mapping, validation, and RPC input accept only the field's `primaryKey`: the explicit `JSONField` alias when present, otherwise the PHP property name. Property-name/alias interchange and implicit setter, case, hyphen, or underscore variants are not accepted. When a primary key and other keys are submitted together, only the primary key is read; non-primary keys are ignored without logging by default. Validation errors returned to clients still use the external alias. Aliases must not contain `.` or `*` (Laravel interprets them as nested paths), otherwise a `DtoException` is thrown while building the mapping plan. See [UPGRADE-4.0.md](UPGRADE-4.0.md).
 
 ## ✅ Data Validation
 
@@ -335,29 +397,21 @@ In 4.0, `JSONField` only describes the mapping between an external alias and a P
 
 > First, install the Hyperf validator: `composer require hyperf/validation`
 
-This library provides rich validation annotations, including:
+This library provides 90+ validation annotations (namespace `Hyperf\DTO\Annotation\Validation`), one-to-one with Laravel validation rules. Common ones include:
 
-- `Required` - Required field
-- `Integer` - Integer
-- `Numeric` - Numeric
-- `Between` - Range validation
-- `Min` / `Max` - Minimum/Maximum value
-- `Email` - Email format
-- `Url` - URL format
-- `Date` - Date format
-- `DateFormat` - Specified date format
-- `Boolean` - Boolean value
-- `Alpha` - Alphabetic characters
-- `AlphaNum` - Alphanumeric characters
-- `AlphaDash` - Alphanumeric characters, dashes, and underscores
-- `Image` - Image file
-- `Json` - JSON format
-- `Nullable` - Nullable
-- `In` - In specified values
-- `NotIn` - Not in specified values
-- `Regex` - Regular expression
-- `Unique` - Database unique
-- `Exists` - Database exists
+| Category | Annotations |
+|------|------|
+| Required | `Required`, `RequiredIf`, `RequiredUnless`, `RequiredWith`, `RequiredWithAll`, `RequiredWithout`, `RequiredWithoutAll`, `RequiredArrayKeys`, `Present`, `Filled` |
+| Type | `Integer`, `Numeric`, `Boolean`, `Str`, `Arr`, `File`, `Image`, `Json`, `Decimal` |
+| Size | `Between`, `Min`, `Max`, `Size`, `Digits`, `DigitsBetween`, `MinDigits`, `MaxDigits`, `MultipleOf`, `Dimensions` (image dimensions) |
+| Format | `Email`, `Url`, `ActiveUrl`, `Ip`, `Ipv4`, `Ipv6`, `Date`, `DateEquals`, `DateFormat`, `Uuid`, `Ulid`, `Regex`, `NotRegex`, `MacAddress`, `HexColor`, `Lowercase`, `Uppercase`, `Ascii`, `Timezone` |
+| String | `Alpha`, `AlphaNum`, `AlphaDash`, `StartsWith`, `EndsWith`, `DoesntStartWith`, `DoesntEndWith`, `Contains` |
+| Comparison | `Gt`, `Gte`, `Lt`, `Lte`, `Same`, `Different`, `Confirmed`, `Before`, `After`, `BeforeOrEqual`, `AfterOrEqual` |
+| Enum | `In`, `NotIn`, `InArray`, `Distinct` |
+| File | `Mimes`, `Mimetypes`, `Extensions` |
+| Database | `Unique`, `Exists` (accepts a Model class name to resolve the table automatically) |
+| Exclusion | `Exclude`, `ExcludeIf`, `ExcludeUnless`, `ExcludeWith`, `ExcludeWithout`, `Prohibits`, `Missing`, `MissingIf`, `MissingUnless`, `MissingWith`, `MissingWithAll` |
+| Other | `Nullable`, `Sometimes`, `Bail`, `Accepted`, `AcceptedIf`, `Declined`, `Validation` (custom rules) |
 
 ### Usage Examples
 
@@ -422,6 +476,8 @@ class ComplexRequest
 }
 ```
 
+> ⚠️ **Note**: String-form rules are split by `|` and parameters are extracted by `:`, so rules containing `|` or `:` (such as `regex:/^(a|b)$/` or `date_format:H:i`) are split incorrectly. For regex rules, use the dedicated `Regex` annotation or the array form.
+
 ### Custom Validation Rules
 
 Create custom validation rules by extending the `BaseValidation` class:
@@ -456,6 +512,35 @@ class RegisterRequest
     public string $mobile;
 }
 ```
+
+## ⚙️ Configuration
+
+The component works without configuration. To customize it, create `config/autoload/dto.php` (or `api_docs.php`):
+
+```php
+<?php
+
+use Hyperf\DTO\Type\Convert;
+
+return [
+    // Enable scan cache (recommended true in production; pre-generate proxy files during deployment)
+    'scan_cacheable' => false,
+
+    // Directory for generated DTO proxy files
+    'proxy_dir' => BASE_PATH . '/runtime/container/proxy/',
+
+    // Property default value level:
+    // 0 - inject no defaults (jsonSerialize falls back via ??; recommended)
+    // 1 - inject defaults for simple type properties (int=0, string='', array=[], bool=false)
+    // 2 - on top of 1, make class type properties nullable with null default
+    'dto_default_value_level' => 0,
+
+    // Global response field name conversion (camel / studly / snake / none / custom)
+    'responses_global_convert' => Convert::SNAKE,
+];
+```
+
+> ⚠️ Note: `scan_cacheable` is read as a **top-level** configuration key. If you use a dedicated `dto.php` config file, make sure the key sits at the config root.
 
 ## 🔧 Advanced Features
 
@@ -508,6 +593,45 @@ $response = Mapper::copyProperties($model, new UserResponse());
 - The shared instance used by `Mapper` has strict modes disabled by default (`bEnforceMapType`, `bStrictNullTypes` and `bStrictNullTypesInArrays` are all `false`), so array input is allowed and `null` handling is lenient. To configure `classMap` / `classFactories`, obtain the shared instance via `Mapper::getJsonMapper()`; it is shared with HTTP/RPC mapping, so the configuration applies to all mappings that go through `Mapper`
 - A single node may contain at most 1024 keys, the whole tree at most 65536 keys, and nesting is limited to 100 levels; exceeding these limits throws `JsonMapper_Exception`
 
+### Response Field Name Conversion
+
+#### Class-level Conversion
+
+```php
+use Hyperf\DTO\Annotation\Dto;
+use Hyperf\DTO\Type\Convert;
+
+#[Dto(responseConvert: Convert::SNAKE)]
+class UserResponse
+{
+    public string $userName; // serialized as user_name
+    public int $loginCount;  // serialized as login_count
+}
+```
+
+#### Global Conversion
+
+Set `responses_global_convert` in the configuration (see the "Configuration" section above). The class-level `#[Dto]` annotation takes precedence.
+
+#### Custom Conversion
+
+Before using `Convert::CUSTOM`, register the conversion closure (for example in a `BootApplication` listener):
+
+```php
+use Hyperf\DTO\Type\ConvertCustom;
+
+ConvertCustom::setClosure(fn (string $name) => 'prefix_' . $name);
+```
+
+### Events
+
+The component dispatches events during startup; listen to them to extend behavior:
+
+| Event | Timing |
+|------|------|
+| `Hyperf\DTO\Event\BeforeDtoStart` | Mainly used to trigger DTO scanning manually in automated tests |
+| `Hyperf\DTO\Event\AfterDtoStart` | Dispatched after route scanning of each server completes; carries the server config and router |
+
 ### RPC Support
 
 In JSON-RPC services, RPC input parameters uniformly use Symfony's `NormalizerInterface::denormalize` (including nested DTOs and BackedEnums); validation is performed by `DtoValidation` reading the original array via external primaryKey. When returning PHP objects, configure `ObjectNormalizerAspect` to intercept `AbstractObjectNormalizer::denormalize` and replace default serialization with `Mapper::map()`, avoiding Symfony's full object graph traversal for responses.
@@ -544,39 +668,6 @@ return [
 
 RPC input uniformly uses `NormalizerInterface::denormalize()`; `ObjectNormalizerAspect` intercepts Symfony's `denormalize` to ensure response serialization uses the DTO field mapping plan from `Mapper::map()`.
 
-### Custom Type Conversion
-
-If you need custom type conversion logic, you can implement your own converter:
-
-```php
-namespace App\Convert;
-
-use Hyperf\DTO\Type\ConvertCustom;
-
-class CustomConvert implements ConvertCustom
-{
-    public function convert(mixed $value): mixed
-    {
-        // Custom conversion logic
-        return $value;
-    }
-}
-```
-
-Use in DTO class:
-
-```php
-use Hyperf\DTO\Annotation\Dto;
-use Hyperf\DTO\Type\Convert;
-
-#[Dto(Convert::SNAKE)]
-class UserResponse
-{
-    public string $name;
-    public int $age;
-}
-```
-
 ## 💡 Best Practices
 
 ### 1. DTO Class Structure Design
@@ -584,6 +675,7 @@ class UserResponse
 - Create independent DTO classes for different request types
 - Use meaningful class names, such as `CreateUserRequest`, `UpdateUserRequest`
 - Store Request DTOs and Response DTOs separately
+- **Prefer concrete classes over interfaces for property types.** A DTO describes a data shape; an interface-typed property means the shape is only known at runtime, and validation, mapping, and API documentation generation all need extra type resolution. For polymorphism, prefer a flat structure with a concrete DTO plus a `type` discriminator. When an interface or abstract class property is unavoidable, declare the concrete class explicitly via `classMap` (both validation and mapping resolve through `classMap`); without it, interface properties skip recursive validation and mapping throws an exception. Note that `classFactories` is only invoked during mapping, and the concrete classes it produces do not contribute validation rules; use `classMap` for inputs that need validation.
 
 ### 2. Validation Rules
 
@@ -627,7 +719,13 @@ class ValidationExceptionHandler extends ExceptionHandler
 }
 ```
 
-### 4. Union Types
+### 4. Production Deployment
+
+- Set `scan_cacheable = true` and run the scan once during build/release to pre-generate proxy files (`runtime/container/proxy/*.dto.proxy.php`), so runtime loads them directly and startup cost is reduced
+- When `scan_cacheable = false`, proxy files are rebuilt automatically after their source file's mtime changes
+- In 4.0, proxies are only responsible for response serialization and no longer generate input alias setters; the proxy cache does not check the generator version, so consider clearing and rebuilding the old proxy directory after upgrading
+
+### 5. Union Types
 
 Union-typed DTO properties (for example `FooA|FooB` or `DateTime|string`) are uniformly handled as the **single first union member**: documentation, validation, and mapping use the same type.
 
@@ -669,6 +767,14 @@ A: No. These two annotations are mutually exclusive as they handle different req
 ### Q: How to handle file uploads?
 
 A: Use the `RequestFormData` annotation, then retrieve the file via `$this->request->file()`.
+
+### Q: How do nested DTO validation rules work?
+
+A: After the outer DTO passes validation, the component recursively validates nested objects (including every non-null element of object arrays) using the validation annotations on the nested class's properties. When a nested field is absent or null, recursive validation is skipped; an empty array still triggers the child class rules, so add `#[Required]` on the outer property if the field must be present.
+
+### Q: Is there a limit on DTO nesting depth?
+
+A: Yes. The maximum nesting depth is 100 to prevent infinite recursion from circular references; exceeding it throws `DtoException`.
 
 ## 🔗 Related Links
 
