@@ -16,7 +16,6 @@ use Hyperf\DTO\Annotation\Validation\RequiredIf;
 use Hyperf\DTO\Annotation\Validation\Validation as CustomValidation;
 use Hyperf\DTO\DtoCommon;
 use Hyperf\DTO\DtoValidation;
-use Hyperf\DTO\Exception\DtoException;
 use Hyperf\DTO\Mapper;
 use Hyperf\DTO\Scan\PropertyEnum;
 use Hyperf\DTO\Scan\PropertyManager;
@@ -42,22 +41,32 @@ class DtoValidationTest extends AbstractTestCase
         parent::tearDown();
     }
 
-    public function testNonArrayDataThrowsDtoException(): void
+    public function testNonArrayDataThrowsValidationException(): void
     {
         $dtoValidation = $this->makeDtoValidation();
 
-        $this->expectException(DtoException::class);
-        $this->expectExceptionMessage('data must be array');
-        $dtoValidation->validate(ValidationChildDto::class, 'scalar-string');
+        try {
+            $dtoValidation->validate(ValidationChildDto::class, 'scalar-string');
+            $this->fail('Expected ValidationException was not thrown.');
+        } catch (ValidationException $e) {
+            $this->assertSame(
+                ['data' => ['Class: ' . ValidationChildDto::class . ' - expected an object/array, got string']],
+                $e->errors()
+            );
+        }
     }
 
-    public function testObjectDataThrowsDtoException(): void
+    public function testObjectDataThrowsValidationException(): void
     {
         $dtoValidation = $this->makeDtoValidation();
 
-        $this->expectException(DtoException::class);
-        $this->expectExceptionMessage('data must be array');
-        $dtoValidation->validate(ValidationChildDto::class, new ArrayObject(['x' => 'filled']));
+        try {
+            $dtoValidation->validate(ValidationChildDto::class, new ArrayObject(['x' => 'filled']));
+            $this->fail('Expected ValidationException was not thrown.');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('data', $e->errors());
+            $this->assertStringContainsString('expected an object/array', $e->errors()['data'][0]);
+        }
     }
 
     public function testNullDataIsValidatedAsEmptyArray(): void

@@ -6,7 +6,6 @@ namespace Hyperf\DTO;
 
 use Hyperf\Context\ApplicationContext;
 use Hyperf\Contract\ValidatorInterface;
-use Hyperf\DTO\Exception\DtoException;
 use Hyperf\DTO\Scan\Property;
 use Hyperf\DTO\Scan\PropertyManager;
 use Hyperf\DTO\Scan\ValidationManager;
@@ -76,13 +75,15 @@ class DtoValidation
     /**
      * 按外部 primaryKey 验证原始输入，并递归处理嵌套 DTO。
      *
-     * @throws DtoException 当数据不是数组时抛出
-     * @throws ValidationException 当验证失败时抛出
+     * @throws ValidationException 当数据不是数组或验证失败时抛出
      */
     protected function validateResolved(string $className, mixed $data): void
     {
         if (! is_array($data)) {
-            throw new DtoException("Class: {$className} - data must be array");
+            // 属于请求数据错误：包装成 ValidationException，让框架按 422 返回而不是 500。
+            $validator = $this->validationFactory->make([], []);
+            $validator->errors()->add('data', "Class: {$className} - expected an object/array, got " . get_debug_type($data));
+            throw $this->buildValidationException($validator);
         }
 
         $validation = $this->classValidation[$className] ??= $this->buildClassValidation($className);
