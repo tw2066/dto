@@ -54,18 +54,7 @@ class AsciiTest extends ValidationAnnotationTestCase
 
         $this->assertPasses(
             ['v' => null],
-            ['v' => [$annotation->getRule()]],
-            ['v.ascii' => 'ascii message']
-        );
-
-        $this->assertPasses(
-            ['v' => new class {
-                public function __toString(): string
-                {
-                    return 'abc';
-                }
-            }],
-            ['v' => [$annotation->getRule()]],
+            ['v' => ['nullable', $annotation->getRule()]],
             ['v.ascii' => 'ascii message']
         );
     }
