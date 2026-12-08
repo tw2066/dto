@@ -7,6 +7,7 @@ namespace HyperfTest\DTO\JsonMapper;
 use DateTime;
 use Hyperf\DTO\Exception\DtoException;
 use Hyperf\DTO\JsonMapper;
+use JsonMapper_Exception;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
@@ -125,6 +126,34 @@ class JsonMapperClassResolutionTest extends TestCase
         $this->assertSame(['2019-03-23'], $dto->items);
     }
 
+    /**
+     * classMap 回调返回空类型属于配置错误，映射时必须显式失败。
+     */
+    public function testClassMapCallbackReturningEmptyTypeFails(): void
+    {
+        $mapper = $this->mapper();
+        $mapper->classMap[UpstreamResolvePlain::class] = static fn () => '';
+
+        $this->expectException(JsonMapper_Exception::class);
+        $this->expectExceptionMessage('Empty type at property "' . UpstreamResolveDto::class . '::$value"');
+
+        $mapper->simpleMap(['value' => ['pStr' => 'x']], new UpstreamResolveDto());
+    }
+
+    /**
+     * classMap 回调返回多类型联合（如 'int|string'）时无法决定目标类型，必须显式失败。
+     */
+    public function testClassMapCallbackReturningUnionTypeFails(): void
+    {
+        $mapper = $this->mapper();
+        $mapper->classMap[UpstreamResolvePlain::class] = static fn () => 'int|string';
+
+        $this->expectException(JsonMapper_Exception::class);
+        $this->expectExceptionMessage('Cannot decide which of the union types shall be used: int|string');
+
+        $mapper->simpleMap(['value' => ['pStr' => 'x']], new UpstreamResolveDto());
+    }
+
     public function testClassMapCallbackSelectsPolymorphicArrayElements(): void
     {
         $mapper = $this->mapper();
@@ -146,6 +175,14 @@ class JsonMapperClassResolutionTest extends TestCase
         $this->assertSame('Lion', $dto->animals[0]->name);
         $this->assertInstanceOf(UpstreamResolveFish::class, $dto->animals[1]);
         $this->assertSame('Clown Fish', $dto->animals[1]->name);
+    }
+
+    public function testResolveMappedClassReturnsNullForEmptyType(): void
+    {
+        $mapper = $this->mapper();
+
+        $this->assertNull($mapper->resolveMappedClass(null, null));
+        $this->assertNull($mapper->resolveMappedClass('', null));
     }
 
     /**

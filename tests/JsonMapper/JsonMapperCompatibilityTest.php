@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace HyperfTest\DTO\JsonMapper;
 
 use BadMethodCallException;
+use Error;
 use Hyperf\DTO\Annotation\ArrayType;
 use Hyperf\DTO\Annotation\JSONField;
 use Hyperf\DTO\JsonMapper;
@@ -62,6 +63,37 @@ class JsonMapperCompatibilityTest extends TestCase
                 $this->assertStringContainsString('cannot be converted to string', $e->getMessage());
             }
         }
+    }
+
+    /**
+     * 非枚举类的构造参数类型错误保持原生 TypeError：
+     * createInstance() 只把枚举、接口和抽象类的实例化错误转为库异常。
+     */
+    public function testNonEnumConstructorTypeErrorIsNotWrapped(): void
+    {
+        $mapper = $this->mapper();
+        $mapper->bStrictObjectTypeChecking = false;
+
+        try {
+            $mapper->simpleMap(['value' => 'abc'], new CompatibilityCtorTypeErrorDto());
+            $this->fail('Expected TypeError was not thrown.');
+        } catch (TypeError $exception) {
+            $this->assertStringContainsString('must be of type int', $exception->getMessage());
+        }
+    }
+
+    /**
+     * 非抽象类构造器内部抛出的 Error 同样原样上抛，避免被误判成“无法实例化抽象类”。
+     */
+    public function testNonAbstractConstructorErrorIsNotWrapped(): void
+    {
+        $mapper = $this->mapper();
+        $mapper->bStrictObjectTypeChecking = false;
+
+        $this->expectException(Error::class);
+        $this->expectExceptionMessage('constructor failure');
+
+        $mapper->simpleMap(['value' => 'boom'], new CompatibilityCtorErrorDto());
     }
 
     public function testNullArrayElementsUseLibraryExceptionAtVariadicBoundary(): void
@@ -263,6 +295,31 @@ class CompatibilityNullableUnionSetterDto
     {
         return $this->value;
     }
+}
+
+class CompatibilityCtorTypeErrorValue
+{
+    public function __construct(public int $n)
+    {
+    }
+}
+
+class CompatibilityCtorTypeErrorDto
+{
+    public ?CompatibilityCtorTypeErrorValue $value = null;
+}
+
+class CompatibilityCtorErrorValue
+{
+    public function __construct()
+    {
+        throw new Error('constructor failure');
+    }
+}
+
+class CompatibilityCtorErrorDto
+{
+    public ?CompatibilityCtorErrorValue $value = null;
 }
 
 class CompatibilityVariadicChildDto

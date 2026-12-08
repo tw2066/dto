@@ -127,6 +127,17 @@ class MappingPlanTest extends TestCase
         $this->mapper()->simpleMap([], new PlanDuplicateAliasDto());
     }
 
+    public function testEmptyAliasIsRejected(): void
+    {
+        // 空别名无法生成可读取的 primaryKey，属于 DTO 定义错误，构建计划时直接失败。
+        $this->expectException(DtoException::class);
+        $this->expectExceptionMessage(
+            'JSONField alias cannot be empty for ' . PlanEmptyAliasDto::class . '::name'
+        );
+
+        $this->mapper()->simpleMap(['name' => 'x'], new PlanEmptyAliasDto());
+    }
+
     public function testAliasPrimaryKeyWinsWhenPropertyNameAlsoPresent(): void
     {
         $dto = $this->mapper()->simpleMap([
@@ -503,6 +514,12 @@ class PlanAliasDto
 {
     #[JSONField('user_name')]
     public string $userName = '';
+}
+
+class PlanEmptyAliasDto
+{
+    #[JSONField('')]
+    public string $name = '';
 }
 
 class PlanDotAliasDto

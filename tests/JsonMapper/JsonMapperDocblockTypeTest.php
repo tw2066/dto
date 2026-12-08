@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace HyperfTest\DTO\JsonMapper;
 
+use ArrayObject;
 use Hyperf\DTO\DtoCommon;
 use Hyperf\DTO\JsonMapper;
 use Hyperf\DTO\Scan\PropertyEnum;
@@ -94,6 +95,64 @@ class JsonMapperDocblockTypeTest extends TestCase
         $this->assertSame('hello', $dto->value);
     }
 
+    public function testMixedGenericArrayDocblockNormalizesToArray(): void
+    {
+        $mapper = new JsonMapper();
+        $mapper->bEnforceMapType = false;
+
+        $dto = $mapper->simpleMap(['items' => [1, 2]], new DocblockMixedGenericArrayDto());
+
+        // array<mixed> 归一为 array，值原样保留
+        $this->assertSame([1, 2], $dto->items);
+    }
+
+    public function testNullableElementArrayDocblockFallsBackToRawValue(): void
+    {
+        $mapper = new JsonMapper();
+        $mapper->bEnforceMapType = false;
+
+        $input = [['city' => 'A'], null];
+        $dto = $mapper->simpleMap(['items' => $input], new DocblockNullableElementArrayDto());
+
+        // 可空元素数组无法确定元素类型，整体按原值写入
+        $this->assertSame($input, $dto->items);
+    }
+
+    public function testNonArrayGenericDocblockFallsBackToRawValue(): void
+    {
+        $mapper = new JsonMapper();
+        $mapper->bEnforceMapType = false;
+
+        $input = [['city' => 'A']];
+        $dto = $mapper->simpleMap(['items' => $input], new DocblockNonArrayGenericDto());
+
+        // 非数组泛型（如 ArrayObject<T>）不参与映射，保留原值
+        $this->assertSame($input, $dto->items);
+    }
+
+    public function testGenericUnionDocblockFallsBackToRawValue(): void
+    {
+        $mapper = new JsonMapper();
+        $mapper->bEnforceMapType = false;
+
+        $input = [['city' => 'A']];
+        $dto = $mapper->simpleMap(['items' => $input], new DocblockGenericUnionDto());
+
+        // 泛型联合类型归一失败后整体按原值写入
+        $this->assertSame($input, $dto->items);
+    }
+
+    public function testNullableShorthandInsideCompoundFallsBackToRawValue(): void
+    {
+        $mapper = new JsonMapper();
+        $mapper->bEnforceMapType = false;
+
+        $dto = $mapper->simpleMap(['items' => ['raw']], new DocblockCompoundNullableDto());
+
+        // 联合类型中出现可空简写时无法确定唯一类型，保留原值
+        $this->assertSame(['raw'], $dto->items);
+    }
+
     public function testThirdPartyUnionDocblockClassCanBeMappedByKnownKeys(): void
     {
         $mapper = new JsonMapper();
@@ -108,6 +167,36 @@ class JsonMapperDocblockTypeTest extends TestCase
         $this->assertArrayHasKey('url', $properties);
         $this->assertArrayHasKey('enum', $properties);
     }
+}
+
+class DocblockMixedGenericArrayDto
+{
+    /** @var array<mixed> */
+    public array $items = [];
+}
+
+class DocblockNullableElementArrayDto
+{
+    /** @var array<?DocblockTypeItem> */
+    public $items;
+}
+
+class DocblockNonArrayGenericDto
+{
+    /** @var ArrayObject<DocblockTypeItem> */
+    public $items;
+}
+
+class DocblockGenericUnionDto
+{
+    /** @var null|ArrayObject<DocblockTypeItem> */
+    public $items;
+}
+
+class DocblockCompoundNullableDto
+{
+    /** @var (?DocblockTypeItem)|string */
+    public $items;
 }
 
 class DocblockTypeItem
