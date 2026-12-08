@@ -80,6 +80,26 @@ class JsonMapperTest extends TestCase
         $this->assertSame([], $annotations);
     }
 
+    public function testParseAnnotationsNewWithEmptyDocBlock(): void
+    {
+        $rc = new ReflectionClass(JsonMapperSimpleTestDto::class);
+        $property = $rc->getProperty('name');
+
+        // 空字符串不是合法 docblock：解析失败时按“无注解”降级，不能中断映射。
+        $annotations = $this->jsonMapper->parseAnnotationsNew($rc, $property, '');
+
+        $this->assertSame([], $annotations);
+    }
+
+    public function testGetSetterNameNormalizesKeyVariants(): void
+    {
+        $mapper = new JsonMapper();
+
+        $this->assertSame('setUserName', $mapper->getSetterName('userName'));
+        $this->assertSame('setUserName', $mapper->getSetterName('user_name'));
+        $this->assertSame('setUserName', $mapper->getSetterName('user-name'));
+    }
+
     public function testMapToClassWithPrivateProperties(): void
     {
         $data = ['name' => 'Private', 'value' => 123];

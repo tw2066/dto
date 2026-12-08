@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace HyperfTest\DTO\JsonMapper;
 
 use DateTime;
+use Hyperf\DTO\Exception\DtoException;
 use Hyperf\DTO\JsonMapper;
 use InvalidArgumentException;
 use JsonMapper_Exception;
@@ -191,6 +192,17 @@ class JsonMapperObjectsTest extends TestCase
         $dto = $this->mapper()->simpleMap(null, new UpstreamObjectPlain());
 
         $this->assertSame('', $dto->pStr);
+    }
+
+    public function testScalarInputIsRejectedWhenEnforcementDisabled(): void
+    {
+        // bEnforceMapType=false 只放行 null/数组/对象；标量输入由 inputArray() 显式拒绝。
+        $this->expectException(DtoException::class);
+        $this->expectExceptionMessage(
+            'Class: ' . UpstreamObjectPlain::class . ' - data must be object or array'
+        );
+
+        $this->mapper()->simpleMap('scalar-input', new UpstreamObjectPlain());
     }
 
     public function testMissingFieldsKeepDefaultsAndExtraKeysAreIgnored(): void

@@ -251,6 +251,21 @@ class JsonMapperArraysTest extends TestCase
         $this->mapper()->simpleMap(['flArray' => 4], new UpstreamArrayScalarsDto());
     }
 
+    /**
+     * 无元素类型的 array 属性同样拒绝标量输入，
+     * 不能让 settype() 把标量静默转成数组。
+     */
+    public function testPlainArrayPropertyRejectsScalarInput(): void
+    {
+        $this->expectException(JsonMapper_Exception::class);
+        $this->expectExceptionMessage(
+            'JSON property "items" in class "' . UpstreamPlainArrayDto::class
+            . '" must be an array, integer given'
+        );
+
+        $this->mapper()->simpleMap(['items' => 5], new UpstreamPlainArrayDto());
+    }
+
     public function testObjectElementInScalarArrayThrows(): void
     {
         $this->expectException(JsonMapper_Exception::class);
@@ -296,6 +311,25 @@ class JsonMapperArraysTest extends TestCase
         $this->assertSame([23], $dto->multipleParamsVal);
     }
 
+    /**
+     * classMap 把 variadic setter 的数组计划类型收窄为元素类型后，
+     * 仍由 variadic 分支按元素逐个映射，而不是整体转换。
+     */
+    public function testVariadicSetterUsesClassMappedElementType(): void
+    {
+        $mapper = $this->mapper();
+        $mapper->bStrictObjectTypeChecking = false;
+        // classMap 目标带前导反斜杠，避免 getFullNamespace() 再拼接 DTO 所在命名空间。
+        $mapper->classMap[DateTime::class . '[]'] = '\\' . DateTime::class;
+
+        $dto = $mapper->simpleMap([
+            'variadicDateTime' => ['2014-01-02'],
+        ], new UpstreamVariadicDto());
+
+        $this->assertCount(1, $dto->getVariadicDateTime());
+        $this->assertSame('2014-01-02', $dto->getVariadicDateTime()[0]->format('Y-m-d'));
+    }
+
     public function testMapArrayPreservesListAndStrangeKeys(): void
     {
         $mapper = new JsonMapper();
@@ -326,6 +360,11 @@ class UpstreamArrayScalarsDto
 
     /** @var array[string] */
     public array $strArrayV2 = [];
+}
+
+class UpstreamPlainArrayDto
+{
+    public array $items = [];
 }
 
 class UpstreamArrayNullableDto

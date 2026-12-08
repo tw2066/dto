@@ -9,7 +9,6 @@ use Hyperf\DTO\JsonMapper;
 use JsonMapper_Exception;
 use PHPUnit\Framework\TestCase;
 use stdClass;
-use TypeError;
 
 /**
  * 改编自 netresearch/jsonmapper（OSL-3.0）的 tests/SimpleTest.php、MixedType_PHP80_Test.php
@@ -102,6 +101,17 @@ class JsonMapperSimpleTypesTest extends TestCase
         $this->assertSame('notype', $dto->internalData['notype']->pStr);
     }
 
+    /**
+     * setter 的联合类型注解无法确定为单一类型时按“无类型”处理，保留原值，
+     * 坏注解不能阻断整个 DTO 的映射。
+     */
+    public function testInvalidSetterParamDocblockFallsBackToRawValue(): void
+    {
+        $dto = $this->mapper()->simpleMap(['value' => ['x']], new UpstreamInvalidUnionSetterDto());
+
+        $this->assertSame(['x'], $dto->value);
+    }
+
     public function testSetterIsPreferredOverDeclaredProperty(): void
     {
         $dto = $this->mapper()->simpleMap(
@@ -130,6 +140,18 @@ class JsonMapperSimpleTypesTest extends TestCase
         $dto = $this->mapper()->simpleMap(['str' => null], new UpstreamScalarDto());
 
         $this->assertNull($dto->str);
+    }
+
+    public function testScalarPropertyRejectsObjectValue(): void
+    {
+        // 标量目标只接受 flat 输入；对象不能隐式转成 int。
+        $this->expectException(JsonMapper_Exception::class);
+        $this->expectExceptionMessage(
+            'JSON property "value" in class "' . SimpleIntPropertyDto::class
+            . '" is of type object and cannot be converted to int'
+        );
+
+        $this->mapper()->simpleMap(['value' => new stdClass()], new SimpleIntPropertyDto());
     }
 
     /**
@@ -282,6 +304,17 @@ class UpstreamSetterOnlyDto
     }
 }
 
+class UpstreamInvalidUnionSetterDto
+{
+    public $value;
+
+    /** @param ?int|string $value */
+    public function setValue($value): void
+    {
+        $this->value = $value;
+    }
+}
+
 class UpstreamSetterPreferredDto
 {
     /** @var string */
@@ -346,7 +379,6 @@ class UnionScalarWideDto
 enum UnionStatus: string
 {
     case A = 'a';
-
     case B = 'b';
 }
 
@@ -358,6 +390,11 @@ class UnionEnumWideDto
     {
         $this->value = $value;
     }
+}
+
+class SimpleIntPropertyDto
+{
+    public int $value = 0;
 }
 
 class SimpleIntWideDto
