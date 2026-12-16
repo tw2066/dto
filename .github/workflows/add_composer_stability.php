@@ -28,6 +28,8 @@ if (json_last_error() !== JSON_ERROR_NONE) {
 // 添加属性
 $data['minimum-stability'] = 'alpha';
 $data['prefer-stable'] = true;
+// Hyperf 3.1 依赖的 nesbot/carbon 2.x 已 EOL 并带有安全通告，CI 临时关闭拦截避免 PHP 8.1 无法安装依赖
+$data['config']['audit']['block-insecure'] = false;
 
 // 编码为 JSON (保持格式)
 $newJsonContent = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
@@ -41,3 +43,4 @@ if (file_put_contents($jsonFile, $newJsonContent) === false) {
 echo "已成功添加属性到 {$jsonFile}:\n";
 echo "  - \"minimum-stability\": \"alpha\"\n";
 echo "  - \"prefer-stable\": true\n";
+echo "  - \"config.audit.block-insecure\": false\n";

@@ -30,6 +30,7 @@ jobs:
 
       - name: Install Dependencies
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           php .github/workflows/add_composer_stability.php
           composer require hyperf/di:3.1.*
           composer update -o
@@ -67,6 +68,7 @@ jobs:
 
       - name: Install Dependencies
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           php .github/workflows/add_composer_stability.php
           composer require hyperf/di:3.2.*
           composer update -o 
