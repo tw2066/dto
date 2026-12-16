@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Hyperf\DTO\Ast;
 
-use Hyperf\Collection\Arr;
 use Hyperf\Di\Annotation\AnnotationCollector;
 use Hyperf\Di\ReflectionManager;
 use Hyperf\Di\ScanHandler\ScanHandlerInterface;
@@ -24,6 +23,8 @@ use function Hyperf\Support\make;
 
 class DtoProxyClass
 {
+    private const MANIFEST_FILENAME = 'dto.proxy.map.json';
+
     protected ?array $classJSONFieldArr = null;
 
     protected ScanHandlerInterface $handler;
@@ -57,27 +58,17 @@ class DtoProxyClass
     public function generic(): void
     {
         $scanned = $this->handler->scan();
-        $proxyDir = $this->dtoConfig->getProxyDir();
         if ($scanned->isScanned()) {
-            if (! is_dir($proxyDir)) {
-                return;
+            $classMap = $this->loadProxyClassMap();
+            if ($classMap !== []) {
+                $classLoader = Composer::getLoader();
+                $classLoader->addClassMap($classMap);
+                $classLoader->register(true);
             }
-            $finder = new Finder();
-            $finder->files()->name('*.dto.proxy.php')->in($proxyDir);
-
-            $classLoader = Composer::getLoader();
-            $classMap = [];
-            foreach ($finder->getIterator() as $value) {
-                $classname = str_replace('_', '\\', $value->getBasename('.dto.proxy.php'));
-                $classMap[$classname] = $value->getPathname();
-            }
-            $classLoader->addClassMap($classMap);
-            $classLoader->register(true);
             return;
         }
-        // 代理文件齐全且开启扫描缓存时跳过(视为构建期产物); 否则走生成逻辑(内部按源文件 mtime 增量跳过)
+        // 代理文件与清单齐全且开启扫描缓存时跳过(视为构建期产物); 否则走生成逻辑(内部按源文件 mtime 增量跳过)
         if (! $this->dtoConfig->isScanCacheable() || $this->hasMissingProxyFile()) {
-            // $this->removeProxies($proxyDir);
             $this->genProxyFile();
         }
 
@@ -85,10 +76,51 @@ class DtoProxyClass
     }
 
     /**
-     * 是否存在尚未生成的代理文件。
+     * 加载代理类映射表：优先读取清单文件，避免反推类名损坏下划线或误加载孤儿代理；
+     * 无清单文件时兼容旧构建产物，回退到目录扫描。
+     *
+     * @return array<string, string>
+     */
+    protected function loadProxyClassMap(): array
+    {
+        $proxyDir = $this->dtoConfig->getProxyDir();
+        if (! is_dir($proxyDir)) {
+            return [];
+        }
+
+        $manifestPath = $this->getManifestPath();
+        if (is_file($manifestPath)) {
+            $decoded = json_decode((string) file_get_contents($manifestPath), true);
+            if (is_array($decoded)) {
+                $classMap = [];
+                foreach ($decoded as $className => $filePath) {
+                    if (is_string($className) && is_string($filePath) && is_file($filePath)) {
+                        $classMap[$className] = $filePath;
+                    }
+                }
+                return $classMap;
+            }
+        }
+
+        $finder = new Finder();
+        $finder->files()->name('*.dto.proxy.php')->in($proxyDir);
+
+        $classMap = [];
+        foreach ($finder->getIterator() as $value) {
+            $classname = str_replace('_', '\\', $value->getBasename('.dto.proxy.php'));
+            $classMap[$classname] = $value->getPathname();
+        }
+        return $classMap;
+    }
+
+    /**
+     * 是否存在尚未生成的代理文件或缺失清单。
      */
     protected function hasMissingProxyFile(): bool
     {
+        if (! is_file($this->getManifestPath())) {
+            return true;
+        }
         foreach ($this->getScanClass() as $class) {
             $rc = ReflectionManager::reflectClass($class);
             $files = new SplFileInfo($rc->getFileName());
@@ -103,13 +135,15 @@ class DtoProxyClass
     protected function genProxyFile(): void
     {
         $classes = $this->getScanClass();
+        $classMap = [];
 
         foreach ($classes as $class) {
-            /** @var Dto $dtoAnnotation */
+            /** @var ?Dto $dtoAnnotation */
             $dtoAnnotation = AnnotationCollector::getClassAnnotation($class, Dto::class);
             $rc = ReflectionManager::reflectClass($class);
             $files = new SplFileInfo($rc->getFileName());
             $proxyClassFilePath = $this->getProxyClassFilePath($class, $files->getRealPath());
+            $classMap[$class] = $proxyClassFilePath;
             if (file_exists($proxyClassFilePath) && filemtime($proxyClassFilePath) >= $files->getMTime()) {
                 continue;
             }
@@ -156,14 +190,19 @@ class DtoProxyClass
             $content = $this->phpParser($class, $files->getRealPath(), $arr, $isCreateJsonSerialize);
             file_put_contents($proxyClassFilePath, $content);
         }
+
+        file_put_contents(
+            $this->getManifestPath(),
+            (string) json_encode($classMap, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT)
+        );
     }
 
     protected function getScanClass(): array
     {
         $dtoClasses = AnnotationCollector::getClassesByAnnotation(Dto::class);
-        $jsonFieldClass = $this->getJSONFieldClass();
+        $jsonFieldClass = $this->getJSONFieldClass() ?? [];
 
-        return Arr::merge(array_keys($dtoClasses), array_keys($jsonFieldClass));
+        return array_values(array_unique(array_merge(array_keys($dtoClasses), array_keys($jsonFieldClass))));
     }
 
     protected function getProxyClassFilePath($generateNamespaceClassName, $realPath): string
@@ -179,6 +218,11 @@ class DtoProxyClass
         return $filename;
     }
 
+    protected function getManifestPath(): string
+    {
+        return $this->dtoConfig->getProxyDir() . self::MANIFEST_FILENAME;
+    }
+
     protected function phpParser(string $classname, $filePath, $propertyArr, $isCreateJsonSerialize): string
     {
         $code = file_get_contents($filePath);
@@ -191,18 +235,5 @@ class DtoProxyClass
         $ast = $traverser->traverse($ast);
         $prettyPrinter = new PrettyPrinter\Standard(['shortArraySyntax' => true]);
         return $prettyPrinter->prettyPrintFile($ast);
-    }
-
-    private function removeProxies($dir): void
-    {
-        if (! is_dir($dir)) {
-            return;
-        }
-        $finder = (new Finder())->files()->name('*.dto.proxy.php')->in($dir);
-        $files = $finder->files();
-        /** @var \Symfony\Component\Finder\SplFileInfo $file */
-        foreach ($files as $file) {
-            unlink($file->getRealPath());
-        }
     }
 }
