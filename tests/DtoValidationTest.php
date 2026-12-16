@@ -854,6 +854,66 @@ class DtoValidationTest extends AbstractTestCase
         $this->assertFalse($validationManager->isGenerated(ValidationGeneratedMarkerThrowDto::class));
     }
 
+    public function testSelfReferencingNestedObjectWithinMaxDepthPasses(): void
+    {
+        $propertyManager = $this->makePropertyManager();
+        $propertyManager->scanClassProperties(ValidationRecursiveNodeDto::class);
+        $this->prepareRules(ValidationRecursiveNodeDto::class, 'label');
+        $dtoValidation = $this->makeDtoValidation($propertyManager);
+
+        // 构造恰好 100 层嵌套（depth = 0..100），应正常通过验证
+        $data = ['label' => 'leaf'];
+        for ($i = 0; $i < 100; ++$i) {
+            $data = ['label' => 'node-' . $i, 'child' => $data];
+        }
+
+        $dtoValidation->validate(ValidationRecursiveNodeDto::class, $data);
+        $this->assertTrue(true);
+    }
+
+    public function testSelfReferencingNestedObjectExceedingMaxDepthThrowsValidationException(): void
+    {
+        $propertyManager = $this->makePropertyManager();
+        $propertyManager->scanClassProperties(ValidationRecursiveNodeDto::class);
+        $this->prepareRules(ValidationRecursiveNodeDto::class, 'label');
+        $dtoValidation = $this->makeDtoValidation($propertyManager);
+
+        // 构造 101 层嵌套（depth = 101），应抛出 ValidationException 而非栈溢出
+        $data = ['label' => 'leaf'];
+        for ($i = 0; $i < 101; ++$i) {
+            $data = ['label' => 'node-' . $i, 'child' => $data];
+        }
+
+        try {
+            $dtoValidation->validate(ValidationRecursiveNodeDto::class, $data);
+            $this->fail('Expected ValidationException was not thrown.');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('data', $e->errors());
+            $this->assertStringContainsString('DTO validation nesting too deep (max 100)', $e->errors()['data'][0]);
+        }
+    }
+
+    public function testSelfReferencingArrayExceedingMaxDepthThrowsValidationException(): void
+    {
+        $propertyManager = $this->makePropertyManager();
+        $propertyManager->scanClassProperties(ValidationRecursiveNodeDto::class);
+        $this->prepareRules(ValidationRecursiveNodeDto::class, 'label');
+        $dtoValidation = $this->makeDtoValidation($propertyManager);
+
+        $data = ['label' => 'leaf'];
+        for ($i = 0; $i < 101; ++$i) {
+            $data = ['label' => 'node-' . $i, 'children' => [$data]];
+        }
+
+        try {
+            $dtoValidation->validate(ValidationRecursiveNodeDto::class, $data);
+            $this->fail('Expected ValidationException was not thrown.');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('data', $e->errors());
+            $this->assertStringContainsString('DTO validation nesting too deep (max 100)', $e->errors()['data'][0]);
+        }
+    }
+
     // ---------------- 工具方法 ----------------
 
     private function prepareAliasScalarRules(): void
@@ -1263,4 +1323,14 @@ class ThrowingGeneratedValidationManager extends ValidationManager
     {
         throw new RuntimeException('boom');
     }
+}
+
+class ValidationRecursiveNodeDto
+{
+    public string $label = '';
+
+    public ?ValidationRecursiveNodeDto $child = null;
+
+    #[ArrayType(ValidationRecursiveNodeDto::class)]
+    public array $children = [];
 }

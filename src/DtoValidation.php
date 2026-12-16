@@ -6,6 +6,7 @@ namespace Hyperf\DTO;
 
 use Hyperf\Context\ApplicationContext;
 use Hyperf\Contract\ValidatorInterface;
+use Hyperf\DTO\Mapping\MappingContext;
 use Hyperf\DTO\Scan\Property;
 use Hyperf\DTO\Scan\PropertyManager;
 use Hyperf\DTO\Scan\ValidationManager;
@@ -77,8 +78,15 @@ class DtoValidation
      *
      * @throws ValidationException 当数据不是数组或验证失败时抛出
      */
-    protected function validateResolved(string $className, mixed $data): void
+    protected function validateResolved(string $className, mixed $data, int $depth = 0): void
     {
+        if ($depth > MappingContext::MAX_DEPTH) {
+            // 与 MappingContext::MAX_DEPTH 对齐，防止自引用 DTO 在映射前因超深嵌套触发调用栈溢出。
+            $validator = $this->validationFactory->make([], []);
+            $validator->errors()->add('data', 'DTO validation nesting too deep (max ' . MappingContext::MAX_DEPTH . '): ' . $className);
+            throw $this->buildValidationException($validator);
+        }
+
         if (! is_array($data)) {
             // 属于请求数据错误：包装成 ValidationException，让框架按 422 返回而不是 500。
             $validator = $this->validationFactory->make([], []);
@@ -102,7 +110,7 @@ class DtoValidation
         }
 
         foreach ($validation['nested'] as [$dataKey, $property]) {
-            $this->validateNestedProperty($property, $dataKey, $data);
+            $this->validateNestedProperty($property, $dataKey, $data, $depth);
         }
     }
 
@@ -133,7 +141,7 @@ class DtoValidation
         ];
     }
 
-    private function validateNestedProperty(Property $property, string $dataKey, array $data): void
+    private function validateNestedProperty(Property $property, string $dataKey, array $data, int $depth): void
     {
         if (! array_key_exists($dataKey, $data)) {
             return;
@@ -143,7 +151,8 @@ class DtoValidation
             $this->validateClassArray(
                 $property->arrClassName ?? $property->arrInterfaceName,
                 $value,
-                max(1, $property->arrayDepth)
+                max(1, $property->arrayDepth),
+                $depth
             );
             return;
         }
@@ -151,7 +160,7 @@ class DtoValidation
         if ($nestedType !== null && is_array($value)) {
             $resolved = $this->mapper()->resolveMappedClass($nestedType, $value);
             if ($resolved !== null) {
-                $this->validateResolved($resolved, $value);
+                $this->validateResolved($resolved, $value, $depth + 1);
             }
         }
     }
@@ -185,7 +194,7 @@ class DtoValidation
         $this->ensuredRules[$className] = true;
     }
 
-    private function validateClassArray(string $className, mixed $value, int $remainingDepth): void
+    private function validateClassArray(string $className, mixed $value, int $remainingDepth, int $depth): void
     {
         if (! is_array($value)) {
             // 非数组值（标量、枚举、对象）没有可递归的 DTO 规则，交给父级规则处理。
@@ -197,12 +206,12 @@ class DtoValidation
                 continue;
             }
             if ($remainingDepth > 1) {
-                $this->validateClassArray($className, $item, $remainingDepth - 1);
+                $this->validateClassArray($className, $item, $remainingDepth - 1, $depth);
                 continue;
             }
             $resolved = $this->mapper()->resolveMappedClass($className, $item);
             if ($resolved !== null) {
-                $this->validateResolved($resolved, $item);
+                $this->validateResolved($resolved, $item, $depth + 1);
             }
         }
     }
