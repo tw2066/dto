@@ -148,6 +148,68 @@ class ValidationManagerAliasTest extends AbstractTestCase
         $this->assertSame('用户姓名', $data['attributes']['name']);
     }
 
+    public function testApiModelPropertyPrefersPrimaryRuleKeyOverTrailingCustomKey(): void
+    {
+        $this->defineApiModelPropertyStub();
+
+        (new Required())->collectProperty(VmAttributesCustomKeyDto::class, 'ids');
+        (new Validation('integer', '', 'ids.*'))->collectProperty(VmAttributesCustomKeyDto::class, 'ids');
+        AnnotationCollector::collectProperty(
+            VmAttributesCustomKeyDto::class,
+            'ids',
+            ApiModelProperty::class,
+            new ApiModelProperty('ID列表')
+        );
+
+        $manager = new ValidationManager();
+        $manager->generateValidation(VmAttributesCustomKeyDto::class, 'ids');
+
+        $data = $manager->getData(VmAttributesCustomKeyDto::class);
+        $this->assertSame('ID列表', $data['attributes']['ids']);
+        $this->assertArrayNotHasKey('ids.*', $data['attributes']);
+    }
+
+    public function testApiModelPropertyPrefersAliasPrimaryKeyOverTrailingCustomKey(): void
+    {
+        $this->defineApiModelPropertyStub();
+
+        (new JSONField('user_ids'))->collectProperty(VmAttributesAliasCustomKeyDto::class, 'ids');
+        (new Required())->collectProperty(VmAttributesAliasCustomKeyDto::class, 'ids');
+        (new Validation('integer', '', 'user_ids.*'))->collectProperty(VmAttributesAliasCustomKeyDto::class, 'ids');
+        AnnotationCollector::collectProperty(
+            VmAttributesAliasCustomKeyDto::class,
+            'ids',
+            ApiModelProperty::class,
+            new ApiModelProperty('用户ID列表')
+        );
+
+        $manager = new ValidationManager();
+        $manager->generateValidation(VmAttributesAliasCustomKeyDto::class, 'ids');
+
+        $data = $manager->getData(VmAttributesAliasCustomKeyDto::class);
+        $this->assertSame('用户ID列表', $data['attributes']['user_ids']);
+        $this->assertArrayNotHasKey('user_ids.*', $data['attributes']);
+    }
+
+    public function testApiModelPropertyFallsBackToCustomKeyWhenNoPrimaryRuleExists(): void
+    {
+        $this->defineApiModelPropertyStub();
+
+        (new Validation('integer', '', 'ids.*'))->collectProperty(VmAttributesCustomKeyOnlyDto::class, 'ids');
+        AnnotationCollector::collectProperty(
+            VmAttributesCustomKeyOnlyDto::class,
+            'ids',
+            ApiModelProperty::class,
+            new ApiModelProperty('ID项')
+        );
+
+        $manager = new ValidationManager();
+        $manager->generateValidation(VmAttributesCustomKeyOnlyDto::class, 'ids');
+
+        $data = $manager->getData(VmAttributesCustomKeyOnlyDto::class);
+        $this->assertSame('ID项', $data['attributes']['ids.*']);
+    }
+
     public function testApiModelPropertyWithoutRulesWritesNoAttributes(): void
     {
         $this->defineApiModelPropertyStub();
@@ -241,4 +303,19 @@ class VmAttributesOnlyDto
 class VmObjectRuleDto
 {
     public string $email = '';
+}
+
+class VmAttributesCustomKeyDto
+{
+    public array $ids = [];
+}
+
+class VmAttributesAliasCustomKeyDto
+{
+    public array $ids = [];
+}
+
+class VmAttributesCustomKeyOnlyDto
+{
+    public array $ids = [];
 }

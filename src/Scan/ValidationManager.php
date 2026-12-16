@@ -84,12 +84,13 @@ class ValidationManager
         }
 
         $ruleArray = [];
-        $lastRuleKey = $fieldName;
+        $primaryRuleKey = $aliasName ?? $fieldName;
+        $lastRuleKey = $primaryRuleKey;
         foreach ($validationArr as $validation) {
             if (empty($validation->getRule())) {
                 continue;
             }
-            $validation->setFieldName($aliasName ?? $fieldName);
+            $validation->setFieldName($primaryRuleKey);
             // Support custom key for nested validation (e.g., 'items.*')
             // 注意: 用局部变量，避免 customKey 污染同一属性后续注解的键
             $ruleKey = $validation->getCustomKey() ?: $validation->getFieldName();
@@ -147,9 +148,11 @@ class ValidationManager
             foreach ($ruleArray as $fieldKey => $rule) {
                 $this->setRule($className, $fieldKey, $rule);
             }
+            // 属性自身存在规则时优先绑定到主规则键，避免同属性后续 customKey（如 ids.*）覆盖主属性名。
+            $attributeKey = isset($ruleArray[$primaryRuleKey]) ? $primaryRuleKey : $lastRuleKey;
             foreach ($allAnnotationArray as $annotation) {
                 if (class_exists(ApiModelProperty::class) && $annotation instanceof ApiModelProperty && ! empty($annotation->value)) {
-                    $this->setAttributes($className, $lastRuleKey, $annotation->value);
+                    $this->setAttributes($className, $attributeKey, $annotation->value);
                 }
             }
         }
