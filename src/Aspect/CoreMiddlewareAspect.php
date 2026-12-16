@@ -17,7 +17,6 @@ use Hyperf\DTO\Mapping\MappingContext;
 use Hyperf\DTO\Scan\MethodParameter;
 use Hyperf\DTO\Scan\MethodParametersManager;
 use Hyperf\DTO\Scan\Scan;
-use Hyperf\HttpMessage\Server\ResponsePlusProxy;
 use Hyperf\HttpMessage\Stream\SwooleStream;
 use Hyperf\HttpServer\CoreMiddleware;
 use InvalidArgumentException;
@@ -50,8 +49,17 @@ class CoreMiddlewareAspect
         $coreMiddleware = $proceedingJoinPoint->getInstance();
         if ($proceedingJoinPoint->methodName === 'transferToResponse') {
             $response = $proceedingJoinPoint->arguments['keys']['response'];
-            $request = $proceedingJoinPoint->arguments['keys']['request'];
-            return $this->transferToResponse($response, $request);
+            // 仅接管 Hyperf CoreMiddleware 未覆盖的普通对象（如 DTO），其余响应类型交回原链路。
+            if (is_object($response)
+                && ! $response instanceof ResponseInterface
+                && ! $response instanceof Arrayable
+                && ! $response instanceof Jsonable
+            ) {
+                return $this->response()
+                    ->addHeader('content-type', 'application/json')
+                    ->setBody(new SwooleStream(Json::encode($response)));
+            }
+            return $proceedingJoinPoint->process();
         }
 
         if ($proceedingJoinPoint->methodName === 'getInjections') {
@@ -69,47 +77,6 @@ class CoreMiddlewareAspect
     protected function response(): ResponsePlusInterface
     {
         return Context::get(ResponseInterface::class);
-    }
-
-    /**
-     * Transfer the non-standard response content to a standard response object.
-     *
-     * @param null|array|Arrayable|Jsonable|object|ResponseInterface|string $response
-     */
-    protected function transferToResponse($response, ServerRequestInterface $request): ResponsePlusInterface
-    {
-        if (is_string($response)) {
-            return $this->response()->addHeader('content-type', 'text/plain')->setBody(new SwooleStream($response));
-        }
-
-        if ($response instanceof ResponseInterface) {
-            return new ResponsePlusProxy($response);
-        }
-
-        if (is_array($response) || $response instanceof Arrayable) {
-            return $this->response()
-                ->addHeader('content-type', 'application/json')
-                ->setBody(new SwooleStream(Json::encode($response)));
-        }
-
-        if ($response instanceof Jsonable) {
-            return $this->response()
-                ->addHeader('content-type', 'application/json')
-                ->setBody(new SwooleStream((string) $response));
-        }
-
-        // object
-        if (is_object($response)) {
-            return $this->response()
-                ->addHeader('content-type', 'application/json')
-                ->setBody(new SwooleStream(Json::encode($response)));
-        }
-
-        if ($this->response()->hasHeader('content-type')) {
-            return $this->response()->setBody(new SwooleStream((string) $response));
-        }
-
-        return $this->response()->addHeader('content-type', 'text/plain')->setBody(new SwooleStream((string) $response));
     }
 
     /**

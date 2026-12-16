@@ -13,90 +13,103 @@ use Hyperf\DTO\Scan\MethodParametersManager;
 use Hyperf\HttpMessage\Server\Response;
 use Hyperf\HttpServer\CoreMiddleware;
 use HyperfTest\DTO\AbstractTestCase;
+use JsonSerializable;
 use Mockery as m;
 use Psr\Container\ContainerInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use stdClass;
-use Swow\Psr7\Message\ResponsePlusInterface;
 
 /**
- * CoreMiddlewareAspect::transferToResponse 全分支测试
+ * CoreMiddlewareAspect::transferToResponse 拦截边界测试：
+ * 仅普通对象由 Aspect 编码为 JSON，其余类型全部委托回原 CoreMiddleware 管道。
  *
  * @internal
  * @coversNothing
  */
 class CoreMiddlewareAspectTransferTest extends AbstractTestCase
 {
-    public function testStringResponseReturnsTextPlain(): void
-    {
-        $result = $this->processTransfer('hello');
-        $this->assertSame('text/plain', $result->getHeaderLine('content-type'));
-        $this->assertSame('hello', (string) $result->getBody());
-    }
-
-    public function testResponseInterfaceReturnsProxy(): void
-    {
-        $response = new Response();
-        $result = $this->processTransfer($response);
-        $this->assertInstanceOf(ResponsePlusInterface::class, $result);
-    }
-
-    public function testArrayResponseReturnsJson(): void
-    {
-        $result = $this->processTransfer(['name' => 'dto']);
-        $this->assertSame('application/json', $result->getHeaderLine('content-type'));
-        $this->assertSame('{"name":"dto"}', (string) $result->getBody());
-    }
-
-    public function testArrayableResponseReturnsJson(): void
-    {
-        $arrayable = m::mock(Arrayable::class);
-        $arrayable->shouldReceive('toArray')->andReturn(['id' => 1]);
-        $arrayable->shouldReceive('jsonSerialize')->andReturn(['id' => 1]);
-
-        $result = $this->processTransfer($arrayable);
-        $this->assertSame('application/json', $result->getHeaderLine('content-type'));
-        $this->assertSame('{"id":1}', (string) $result->getBody());
-    }
-
-    public function testJsonableResponseReturnsJson(): void
-    {
-        $jsonable = m::mock(Jsonable::class);
-        $jsonable->shouldReceive('__toString')->andReturn('{"a":1}');
-
-        $result = $this->processTransfer($jsonable);
-        $this->assertSame('application/json', $result->getHeaderLine('content-type'));
-        $this->assertSame('{"a":1}', (string) $result->getBody());
-    }
-
-    public function testObjectResponseReturnsJson(): void
+    public function testObjectResponseReturnsJsonWithoutCallingOriginalPipeline(): void
     {
         $object = new stdClass();
         $object->name = 'dto';
 
-        $result = $this->processTransfer($object);
+        [$result, $delegated] = $this->processTransfer($object);
+
+        $this->assertFalse($delegated);
         $this->assertSame('application/json', $result->getHeaderLine('content-type'));
         $this->assertSame('{"name":"dto"}', (string) $result->getBody());
     }
 
-    public function testScalarWithPresetContentTypeKeepsHeader(): void
+    public function testJsonSerializableObjectReturnsJsonWithoutCallingOriginalPipeline(): void
     {
-        // 已有 content-type 时不再覆盖，仅 (string) 强转输出
-        $contextResponse = new Response();
-        $contextResponse->addHeader('content-type', 'text/html');
-        Context::set(ResponseInterface::class, $contextResponse);
+        $object = new class implements JsonSerializable {
+            public function jsonSerialize(): array
+            {
+                return ['user_name' => 'alice'];
+            }
+        };
 
-        $result = $this->processTransferWithExistingContext(123);
-        $this->assertSame('text/html', $result->getHeaderLine('content-type'));
-        $this->assertSame('123', (string) $result->getBody());
+        [$result, $delegated] = $this->processTransfer($object);
+
+        $this->assertFalse($delegated);
+        $this->assertSame('application/json', $result->getHeaderLine('content-type'));
+        $this->assertSame('{"user_name":"alice"}', (string) $result->getBody());
     }
 
-    public function testScalarWithoutContentTypeFallsBackToTextPlain(): void
+    public function testStringResponseDelegatesToOriginalPipeline(): void
     {
-        $result = $this->processTransfer(123);
-        $this->assertSame('text/plain', $result->getHeaderLine('content-type'));
-        $this->assertSame('123', (string) $result->getBody());
+        [$result, $delegated] = $this->processTransfer('hello');
+
+        $this->assertTrue($delegated);
+        $this->assertSame('delegated:string', $result);
+    }
+
+    public function testResponseInterfaceDelegatesToOriginalPipeline(): void
+    {
+        [$result, $delegated] = $this->processTransfer(new Response());
+
+        $this->assertTrue($delegated);
+        $this->assertSame('delegated:object', $result);
+    }
+
+    public function testArrayResponseDelegatesToOriginalPipeline(): void
+    {
+        [$result, $delegated] = $this->processTransfer(['name' => 'dto']);
+
+        $this->assertTrue($delegated);
+        $this->assertSame('delegated:array', $result);
+    }
+
+    public function testArrayableResponseDelegatesToOriginalPipeline(): void
+    {
+        $arrayable = m::mock(Arrayable::class);
+
+        [$result, $delegated] = $this->processTransfer($arrayable);
+
+        $this->assertTrue($delegated);
+        $this->assertSame('delegated:object', $result);
+    }
+
+    public function testJsonableResponseDelegatesToOriginalPipeline(): void
+    {
+        $jsonable = m::mock(Jsonable::class);
+
+        [$result, $delegated] = $this->processTransfer($jsonable);
+
+        $this->assertTrue($delegated);
+        $this->assertSame('delegated:object', $result);
+    }
+
+    public function testScalarAndNullResponsesDelegateToOriginalPipeline(): void
+    {
+        [$intResult, $intDelegated] = $this->processTransfer(123);
+        [$nullResult, $nullDelegated] = $this->processTransfer(null);
+
+        $this->assertTrue($intDelegated);
+        $this->assertSame('delegated:integer', $intResult);
+        $this->assertTrue($nullDelegated);
+        $this->assertSame('delegated:NULL', $nullResult);
     }
 
     public function testProcessRoutesOtherMethodsToOriginalPipeline(): void
@@ -121,20 +134,25 @@ class CoreMiddlewareAspectTransferTest extends AbstractTestCase
         );
     }
 
-    private function processTransfer(mixed $response): ResponseInterface
+    /**
+     * @return array{mixed, bool}
+     */
+    private function processTransfer(mixed $response): array
     {
         Context::set(ResponseInterface::class, new Response());
-        return $this->processTransferWithExistingContext($response);
-    }
-
-    private function processTransferWithExistingContext(mixed $response): ResponseInterface
-    {
+        $delegated = false;
         $pjp = new ProceedingJoinPoint(
             fn () => null,
             CoreMiddleware::class,
             'transferToResponse',
             ['keys' => ['response' => $response, 'request' => m::mock(ServerRequestInterface::class)]]
         );
-        return $this->makeAspect()->process($pjp);
+        $pjp->pipe = static function (ProceedingJoinPoint $point) use (&$delegated) {
+            $delegated = true;
+            return 'delegated:' . gettype($point->arguments['keys']['response']);
+        };
+
+        $result = $this->makeAspect()->process($pjp);
+        return [$result, $delegated];
     }
 }
