@@ -777,6 +777,116 @@ class CoreMiddlewareAspectInjectionTest extends AbstractTestCase
         $this->assertSame([], $injections[0]);
     }
 
+    public function testOptionalAnnotatedDtoStillMapsInsteadOfReturningDefaultNull(): void
+    {
+        $manager = $this->makeManager();
+        $manager->setMethodParameters(AspectOptionalQueryController::class, 'handle');
+
+        $query = ['name' => 'optional', 'age' => 28];
+        $request = m::mock(ServerRequestInterface::class);
+        $request->shouldReceive('getQueryParams')->andReturn($query);
+        Context::set(ServerRequestInterface::class, $request);
+
+        $dtoValidation = m::mock(DtoValidation::class);
+        $dtoValidation->shouldNotReceive('validate');
+
+        $aspect = new CoreMiddlewareAspect($this->makeContainer($dtoValidation, AspectInjectDto::class), $manager);
+        $definition = new ReflectionType(AspectInjectDto::class, true, [
+            'name' => 'req',
+            'defaultValueAvailable' => true,
+            'defaultValue' => null,
+        ]);
+
+        $injections = $aspect->process($this->makePjp(
+            null,
+            [$definition],
+            AspectOptionalQueryController::class . '::handle',
+            []
+        ));
+
+        $this->assertInstanceOf(AspectInjectDto::class, $injections[0]);
+        $this->assertSame('optional', $injections[0]->name);
+        $this->assertSame(28, $injections[0]->age);
+    }
+
+    public function testOptionalAnnotatedArrayParamStillMaps(): void
+    {
+        $manager = $this->makeManager();
+        $manager->setMethodParameters(AspectOptionalArrayController::class, 'handle');
+        $manager->scanClassMethodParam(AspectOptionalArrayController::class, 'handle');
+
+        $request = m::mock(ServerRequestInterface::class);
+        $request->shouldReceive('getParsedBody')->andReturn([['name' => 'opt', 'age' => 9]]);
+        Context::set(ServerRequestInterface::class, $request);
+
+        $dtoValidation = m::mock(DtoValidation::class);
+        $aspect = new CoreMiddlewareAspect($this->makeContainer($dtoValidation), $manager);
+        $definition = new ReflectionType('array', false, [
+            'name' => 'items',
+            'defaultValueAvailable' => true,
+            'defaultValue' => [],
+        ]);
+
+        $injections = $aspect->process($this->makePjp(
+            null,
+            [$definition],
+            AspectOptionalArrayController::class . '::handle',
+            []
+        ));
+
+        $this->assertCount(1, $injections[0]);
+        $this->assertInstanceOf(AspectInjectDto::class, $injections[0][0]);
+        $this->assertSame('opt', $injections[0][0]->name);
+    }
+
+    public function testOptionalUnannotatedClassParameterKeepsDefaultValue(): void
+    {
+        $manager = $this->makeManager();
+        $manager->setMethodParameters(AspectOptionalPlainController::class, 'handle');
+
+        $container = m::mock(ContainerInterface::class);
+        $container->shouldNotReceive('get');
+        $aspect = new CoreMiddlewareAspect($container, $manager);
+        $definition = new ReflectionType(AspectInjectDto::class, true, [
+            'name' => 'req',
+            'defaultValueAvailable' => true,
+            'defaultValue' => null,
+        ]);
+
+        $injections = $aspect->process($this->makePjp(
+            null,
+            [$definition],
+            AspectOptionalPlainController::class . '::handle',
+            []
+        ));
+
+        $this->assertSame([null], $injections);
+    }
+
+    public function testRequestHeaderHandlesEmptyHeaderValueArraySafely(): void
+    {
+        $manager = $this->makeManager();
+        $manager->setMethodParameters(AspectHeaderController::class, 'handle');
+
+        $request = m::mock(ServerRequestInterface::class);
+        $request->shouldReceive('getHeaders')->andReturn(['name' => [], 'age' => ['7']]);
+        Context::set(ServerRequestInterface::class, $request);
+
+        $dtoValidation = m::mock(DtoValidation::class);
+        $this->expectValidation($dtoValidation, AspectInjectDto::class, ['name' => '', 'age' => '7']);
+
+        $aspect = new CoreMiddlewareAspect($this->makeContainer($dtoValidation, AspectInjectDto::class), $manager);
+        $injections = $aspect->process($this->makePjp(
+            null,
+            [$this->makeDefinition(AspectInjectDto::class, 'req')],
+            AspectHeaderController::class . '::handle',
+            []
+        ));
+
+        $this->assertSame('', $injections[0]->name);
+        $this->assertSame(7, $injections[0]->age);
+    }
+
     // ---------------- 工具方法 ----------------
 
     private function expectValidation(m\MockInterface $mock, string $className, array $data): void
@@ -1059,6 +1169,30 @@ class AspectValidNestedArrayController
      * @param AspectInjectDto[][] $items
      */
     public function handle(#[RequestBody] #[Valid] array $items)
+    {
+    }
+}
+
+class AspectOptionalQueryController
+{
+    public function handle(#[RequestQuery] ?AspectInjectDto $req = null)
+    {
+    }
+}
+
+class AspectOptionalArrayController
+{
+    /**
+     * @param AspectInjectDto[] $items
+     */
+    public function handle(#[RequestBody] array $items = [])
+    {
+    }
+}
+
+class AspectOptionalPlainController
+{
+    public function handle(?AspectInjectDto $req = null)
     {
     }
 }

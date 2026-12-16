@@ -4,11 +4,15 @@ declare(strict_types=1);
 
 namespace HyperfTest\DTO;
 
+use Closure;
 use Hyperf\Context\ApplicationContext;
 use Hyperf\Context\Context;
 use Hyperf\Contract\ContainerInterface;
+use Hyperf\Contract\NormalizerInterface;
 use Hyperf\Di\Annotation\AnnotationCollector;
+use Hyperf\Di\Aop\ProceedingJoinPoint;
 use Hyperf\Di\MethodDefinitionCollector;
+use Hyperf\Di\ReflectionType;
 use Hyperf\DTO\Aspect\CoreMiddlewareAspect;
 use Hyperf\DTO\DtoCommon;
 use Hyperf\DTO\DtoValidation;
@@ -19,6 +23,7 @@ use Hyperf\DTO\Scan\Scan;
 use Hyperf\DTO\Scan\ValidationManager;
 use Hyperf\HttpMessage\Server\Request;
 use Hyperf\HttpMessage\Server\Response;
+use Hyperf\HttpServer\CoreMiddleware;
 use HyperfTest\DTO\Controller\LazyScanController;
 use HyperfTest\DTO\Request\LazyScanRequest;
 use Mockery as m;
@@ -99,6 +104,70 @@ class CoreMiddlewareAspectLazyScanTest extends TestCase
         $this->assertTrue($manager->isMethodScanned(LazyScanController::class, 'plain'));
     }
 
+    public function testLazyScanMapsArrayRequestBodyWhenMetadataMissing()
+    {
+        $manager = $this->makeManager();
+        $this->assertFalse($manager->isMethodScanned(LazyScanController::class, 'batch'));
+
+        [$aspect, $scan] = $this->makeAspect($manager, [
+            ['name' => 'a', 'age' => 10],
+            ['name' => 'b', 'age' => 20],
+        ]);
+
+        $reflection = new ReflectionMethod($aspect, 'arrayValidateAndMap');
+        $reflection->setAccessible(true);
+        $result = $reflection->invoke($aspect, LazyScanController::class . '::batch', 'items');
+
+        $this->assertCount(2, $result);
+        $this->assertInstanceOf(LazyScanRequest::class, $result[0]);
+        $this->assertSame('a', $result[0]->name);
+        $this->assertSame(20, $result[1]->age);
+        $this->assertSame(1, $scan->scanCount);
+        $this->assertTrue($manager->isMethodScanned(LazyScanController::class, 'batch'));
+    }
+
+    public function testLazyScanValidatesRpcParameterWhenMetadataMissing()
+    {
+        $manager = $this->makeManager();
+        $this->assertFalse($manager->isMethodScanned(LazyScanController::class, 'rpcValid'));
+
+        $payload = ['name' => 'rpc', 'age' => 25];
+        $dtoValidation = m::mock(DtoValidation::class);
+        $dtoValidation->shouldReceive('validate')->once()->with(LazyScanRequest::class, $payload);
+
+        [$aspect, $scan] = $this->makeAspect($manager, [], $dtoValidation);
+
+        $dto = new LazyScanRequest();
+        $normalizer = m::mock(NormalizerInterface::class);
+        $normalizer->shouldReceive('denormalize')->once()->with($payload, LazyScanRequest::class)->andReturn($dto);
+        $coreMiddleware = m::mock(CoreMiddleware::class);
+        $coreMiddleware->shouldReceive('getNormalizer')->andReturn($normalizer);
+
+        $pjp = new ProceedingJoinPoint(
+            Closure::bind(fn () => null, $coreMiddleware),
+            CoreMiddleware::class,
+            'getInjections',
+            [
+                'keys' => [
+                    'definitions' => [
+                        new ReflectionType(LazyScanRequest::class, false, [
+                            'name' => 'request',
+                            'defaultValueAvailable' => false,
+                        ]),
+                    ],
+                    'callableName' => LazyScanController::class . '::rpcValid',
+                    'arguments' => [0 => $payload],
+                ],
+            ]
+        );
+
+        $injections = $aspect->process($pjp);
+
+        $this->assertSame([$dto], $injections);
+        $this->assertSame(1, $scan->scanCount);
+        $this->assertTrue($manager->isMethodScanned(LazyScanController::class, 'rpcValid'));
+    }
+
     private function makeManager(): MethodParametersManager
     {
         $dtoCommon = new DtoCommon();
@@ -109,7 +178,7 @@ class CoreMiddlewareAspectLazyScanTest extends TestCase
     /**
      * @return array{CoreMiddlewareAspect, Scan}
      */
-    private function makeAspect(MethodParametersManager $manager, array $parsedBody): array
+    private function makeAspect(MethodParametersManager $manager, array $parsedBody, ?DtoValidation $dtoValidation = null): array
     {
         $container = m::mock(ContainerInterface::class);
         $scan = new class($container, new MethodDefinitionCollector(), new DtoCommon(), new PropertyManager(new DtoCommon(), new PropertyEnum()), new ValidationManager(), $manager) extends Scan {
@@ -121,7 +190,7 @@ class CoreMiddlewareAspectLazyScanTest extends TestCase
                 parent::scan($className, $methodName);
             }
         };
-        $dtoValidation = m::mock(DtoValidation::class)->shouldIgnoreMissing();
+        $dtoValidation ??= m::mock(DtoValidation::class)->shouldIgnoreMissing();
         $container->shouldReceive('has')->andReturnUsing(static fn ($id) => class_exists($id) || interface_exists($id));
         $container->shouldReceive('get')->andReturnUsing(static fn ($id) => match ($id) {
             Scan::class => $scan,

@@ -14,6 +14,7 @@ use Hyperf\DTO\DtoValidation;
 use Hyperf\DTO\Exception\DtoException;
 use Hyperf\DTO\Mapper;
 use Hyperf\DTO\Mapping\MappingContext;
+use Hyperf\DTO\Scan\MethodParameter;
 use Hyperf\DTO\Scan\MethodParametersManager;
 use Hyperf\DTO\Scan\Scan;
 use Hyperf\HttpMessage\Server\ResponsePlusProxy;
@@ -119,13 +120,7 @@ class CoreMiddlewareAspect
      */
     protected function validateAndMap(string $callableName, string $paramName, string $className, $obj = null): mixed
     {
-        [$controllerName, $methodName] = explode('::', $callableName);
-        $methodParameter = $this->methodParametersManager->getMethodParameter($controllerName, $methodName, $paramName);
-        if ($methodParameter == null && ! $this->methodParametersManager->isMethodScanned($controllerName, $methodName)) {
-            // 元数据缺失时按需懒扫描（如 PHPUnit 测试下 BeforeServerListener 不会触发）
-            $this->container->get(Scan::class)->scan($controllerName, $methodName);
-            $methodParameter = $this->methodParametersManager->getMethodParameter($controllerName, $methodName, $paramName);
-        }
+        $methodParameter = $this->resolveMethodParameter($callableName, $paramName);
         if ($methodParameter == null) {
             return $obj ?? $this->container->get($className);
         }
@@ -141,7 +136,7 @@ class CoreMiddlewareAspect
         } elseif ($methodParameter->isRequestHeader()) {
             // Header 名大小写不敏感（RFC 7230），统一小写后与 DTO 别名精确匹配。
             $param = array_change_key_case(array_map(function ($value) {
-                return $value[0];
+                return $value[0] ?? '';
             }, $request->getHeaders()), CASE_LOWER);
         }
         if ($methodParameter->isValid()) {
@@ -152,12 +147,12 @@ class CoreMiddlewareAspect
 
     protected function arrayValidateAndMap(string $callableName, string $paramName): array
     {
-        [$controllerName, $methodName] = explode('::', $callableName);
-        $methodParameter = $this->methodParametersManager->getMethodParameter($controllerName, $methodName, $paramName);
+        $methodParameter = $this->resolveMethodParameter($callableName, $paramName);
         if (! $methodParameter?->isRequestBody()) {
             return [];
         }
 
+        [$controllerName, $methodName] = explode('::', $callableName, 2);
         $property = $this->methodParametersManager->getProperty($controllerName, $methodName, $paramName);
         /** @var ServerRequestInterface $request */
         $request = Context::get(ServerRequestInterface::class);
@@ -226,6 +221,25 @@ class CoreMiddlewareAspect
     }
 
     /**
+     * 读取方法参数元数据；缺失且方法尚未扫描时按需补扫（如 PHPUnit 测试下未触发 BeforeServerListener）。
+     */
+    private function resolveMethodParameter(string $callableName, string $paramName): ?MethodParameter
+    {
+        if (! str_contains($callableName, '::')) {
+            return null;
+        }
+        [$controllerName, $methodName] = explode('::', $callableName, 2);
+        $methodParameter = $this->methodParametersManager->getMethodParameter($controllerName, $methodName, $paramName);
+        if ($methodParameter === null && ! $this->methodParametersManager->isMethodScanned($controllerName, $methodName)) {
+            if (class_exists($controllerName) && method_exists($controllerName, $methodName) && $this->container->has(Scan::class)) {
+                $this->container->get(Scan::class)->scan($controllerName, $methodName);
+                $methodParameter = $this->methodParametersManager->getMethodParameter($controllerName, $methodName, $paramName);
+            }
+        }
+        return $methodParameter;
+    }
+
+    /**
      * @param ReflectionType[] $definitions
      * @param mixed $coreMiddleware
      */
@@ -233,31 +247,43 @@ class CoreMiddlewareAspect
     {
         $injections = [];
         foreach ($definitions as $pos => $definition) {
-            $value = $arguments[$pos] ?? $arguments[$definition->getMeta('name')] ?? null;
+            $paramName = $definition->getMeta('name');
+            $typeName = $definition->getName();
+            $value = $arguments[$pos] ?? $arguments[$paramName] ?? null;
             if ($value === null) {
                 if ($definition->getMeta('defaultValueAvailable')) {
-                    $injections[] = $definition->getMeta('defaultValue');
-                } elseif ($this->container->has($definition->getName())) {
+                    // 标注了 DTO 契约注解的可选参数（如 #[RequestQuery] ?DemoQuery $q = null）仍应执行映射，
+                    // 仅对无 DTO 注解的普通参数直接回退默认值。
+                    $isDtoCandidateType = $typeName === 'array' || class_exists($typeName) || interface_exists($typeName);
+                    $methodParameter = $isDtoCandidateType ? $this->resolveMethodParameter($callableName, $paramName) : null;
+                    if ($methodParameter !== null) {
+                        if ($typeName === 'array') {
+                            $injections[] = $this->arrayValidateAndMap($callableName, $paramName);
+                        } else {
+                            $injections[] = $this->validateAndMap($callableName, $paramName, $typeName);
+                        }
+                    } else {
+                        $injections[] = $definition->getMeta('defaultValue');
+                    }
+                } elseif ($this->container->has($typeName)) {
                     // 参数注解存在时只创建映射目标，避免先 get 后 make 重复实例化。
-                    $injections[] = $this->validateAndMap($callableName, $definition->getMeta('name'), $definition->getName());
-                } elseif ($definition->getName() === 'array') {
+                    $injections[] = $this->validateAndMap($callableName, $paramName, $typeName);
+                } elseif ($typeName === 'array') {
                     // 修改 支持json数组
-                    $injections[] = $this->arrayValidateAndMap($callableName, $definition->getMeta('name'));
+                    $injections[] = $this->arrayValidateAndMap($callableName, $paramName);
                 } elseif ($definition->allowsNull()) {
                     $injections[] = null;
                 } else {
-                    throw new InvalidArgumentException("Parameter '{$definition->getMeta('name')}' "
+                    throw new InvalidArgumentException("Parameter '{$paramName}' "
                         . "of {$callableName} should not be null");
                 }
             } else {
                 // RPC 参数统一走 Symfony denormalize；带 #[Valid] 的仍先验证。
-                [$controllerName, $methodName] = explode('::', $callableName);
-                $className = $definition->getName();
-                $methodParameter = $this->methodParametersManager->getMethodParameter($controllerName, $methodName, $definition->getMeta('name'));
+                $methodParameter = $this->resolveMethodParameter($callableName, $paramName);
                 if ($methodParameter?->isValid()) {
-                    $this->container->get(DtoValidation::class)->validate($className, $value);
+                    $this->container->get(DtoValidation::class)->validate($typeName, $value);
                 }
-                $injections[] = $coreMiddleware->getNormalizer()->denormalize($value, $className);
+                $injections[] = $coreMiddleware->getNormalizer()->denormalize($value, $typeName);
             }
         }
         return $injections;

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace HyperfTest\DTO\Controller;
 
 use Hyperf\DTO\Annotation\Contracts\RequestBody;
+use Hyperf\DTO\Annotation\Contracts\Valid;
 use Hyperf\HttpServer\Annotation\Controller;
 use Hyperf\HttpServer\Annotation\PostMapping;
 use HyperfTest\DTO\Request\LazyScanRequest;
@@ -34,5 +35,19 @@ class LazyScanController
     public function plain(int $id): array
     {
         return [$id];
+    }
+
+    /**
+     * @param LazyScanRequest[] $items
+     */
+    #[PostMapping(path: 'batch')]
+    public function batch(#[RequestBody] array $items): array
+    {
+        return $items;
+    }
+
+    public function rpcValid(#[Valid] LazyScanRequest $request): array
+    {
+        return [];
     }
 }
