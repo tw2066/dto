@@ -10,8 +10,10 @@ use Hyperf\DTO\Mapping\MappingContext;
 use Hyperf\DTO\Scan\Property;
 use Hyperf\DTO\Scan\PropertyManager;
 use Hyperf\DTO\Scan\ValidationManager;
+use Hyperf\Support\MessageBag;
 use Hyperf\Validation\Contract\ValidatorFactoryInterface;
 use Hyperf\Validation\ValidationException;
+use Hyperf\Validation\Validator;
 
 /**
  * DTO 验证类
@@ -46,7 +48,7 @@ class DtoValidation
      * 验证 DTO 数据
      * @param mixed $data
      */
-    public function validate(string $className, $data): void
+    public function validate(string $className, $data, string $pathPrefix = ''): void
     {
         $className = ltrim($className, '\\');
         if ($this->validationFactory === null) {
@@ -56,7 +58,7 @@ class DtoValidation
             // RPC 的 array/mixed 等参数没有 DTO 类规则，元素验证由调用方负责。
             return;
         }
-        $this->validateResolved($className, $data ?? []);
+        $this->validateResolved($className, $data ?? [], 0, $pathPrefix);
     }
 
     /**
@@ -78,19 +80,21 @@ class DtoValidation
      *
      * @throws ValidationException 当数据不是数组或验证失败时抛出
      */
-    protected function validateResolved(string $className, mixed $data, int $depth = 0): void
+    protected function validateResolved(string $className, mixed $data, int $depth = 0, string $pathPrefix = ''): void
     {
         if ($depth > MappingContext::MAX_DEPTH) {
             // 与 MappingContext::MAX_DEPTH 对齐，防止自引用 DTO 在映射前因超深嵌套触发调用栈溢出。
+            $errorKey = $pathPrefix !== '' ? $pathPrefix : 'data';
             $validator = $this->validationFactory->make([], []);
-            $validator->errors()->add('data', 'DTO validation nesting too deep (max ' . MappingContext::MAX_DEPTH . '): ' . $className);
+            $validator->errors()->add($errorKey, 'DTO validation nesting too deep (max ' . MappingContext::MAX_DEPTH . '): ' . $className);
             throw $this->buildValidationException($validator);
         }
 
         if (! is_array($data)) {
             // 属于请求数据错误：包装成 ValidationException，让框架按 422 返回而不是 500。
+            $errorKey = $pathPrefix !== '' ? $pathPrefix : 'data';
             $validator = $this->validationFactory->make([], []);
-            $validator->errors()->add('data', "Class: {$className} - expected an object/array, got " . get_debug_type($data));
+            $validator->errors()->add($errorKey, "Class: {$className} - expected an object/array, got " . get_debug_type($data));
             throw $this->buildValidationException($validator);
         }
 
@@ -105,12 +109,12 @@ class DtoValidation
                 static::$isValidationCustomAttributes ? $validation['attributes'] : []
             );
             if ($validator->fails()) {
-                throw $this->buildValidationException($validator);
+                throw $this->buildValidationException($this->applyPathPrefix($validator, $pathPrefix));
             }
         }
 
         foreach ($validation['nested'] as [$dataKey, $property]) {
-            $this->validateNestedProperty($property, $dataKey, $data, $depth);
+            $this->validateNestedProperty($property, $dataKey, $data, $depth, $pathPrefix);
         }
     }
 
@@ -141,18 +145,20 @@ class DtoValidation
         ];
     }
 
-    private function validateNestedProperty(Property $property, string $dataKey, array $data, int $depth): void
+    private function validateNestedProperty(Property $property, string $dataKey, array $data, int $depth, string $pathPrefix = ''): void
     {
         if (! array_key_exists($dataKey, $data)) {
             return;
         }
         $value = $data[$dataKey];
+        $childPrefix = $pathPrefix === '' ? $dataKey : $pathPrefix . '.' . $dataKey;
         if ($property->isClassArray()) {
             $this->validateClassArray(
                 $property->arrClassName ?? $property->arrInterfaceName,
                 $value,
                 max(1, $property->arrayDepth),
-                $depth
+                $depth,
+                $childPrefix
             );
             return;
         }
@@ -160,7 +166,7 @@ class DtoValidation
         if ($nestedType !== null && is_array($value)) {
             $resolved = $this->mapper()->resolveMappedClass($nestedType, $value);
             if ($resolved !== null) {
-                $this->validateResolved($resolved, $value, $depth + 1);
+                $this->validateResolved($resolved, $value, $depth + 1, $childPrefix);
             }
         }
     }
@@ -194,25 +200,64 @@ class DtoValidation
         $this->ensuredRules[$className] = true;
     }
 
-    private function validateClassArray(string $className, mixed $value, int $remainingDepth, int $depth): void
+    private function validateClassArray(string $className, mixed $value, int $remainingDepth, int $depth, string $pathPrefix = ''): void
     {
         if (! is_array($value)) {
             // 非数组值（标量、枚举、对象）没有可递归的 DTO 规则，交给父级规则处理。
             return;
         }
-        foreach ($value as $item) {
+        foreach ($value as $index => $item) {
             if (! is_array($item)) {
                 // 标量、枚举和对象叶子不参与 DTO 递归验证。
                 continue;
             }
+            $itemPrefix = $pathPrefix === '' ? (string) $index : $pathPrefix . '.' . $index;
             if ($remainingDepth > 1) {
-                $this->validateClassArray($className, $item, $remainingDepth - 1, $depth);
+                $this->validateClassArray($className, $item, $remainingDepth - 1, $depth, $itemPrefix);
                 continue;
             }
             $resolved = $this->mapper()->resolveMappedClass($className, $item);
             if ($resolved !== null) {
-                $this->validateResolved($resolved, $item, $depth + 1);
+                $this->validateResolved($resolved, $item, $depth + 1, $itemPrefix);
             }
         }
+    }
+
+    /**
+     * 为子验证器的错误键与失败规则键补齐父级路径和数组下标前缀。
+     */
+    private function applyPathPrefix(ValidatorInterface $validator, string $pathPrefix): ValidatorInterface
+    {
+        if ($pathPrefix === '') {
+            return $validator;
+        }
+
+        $prefixedMessages = [];
+        foreach ($validator->errors()->messages() as $key => $messages) {
+            $prefixedMessages[$pathPrefix . '.' . $key] = $messages;
+        }
+
+        if ($validator instanceof Validator) {
+            $prefixedFailedRules = [];
+            foreach ($validator->failed() as $key => $rules) {
+                $prefixedFailedRules[$pathPrefix . '.' . $key] = $rules;
+            }
+            $rewriter = function () use ($prefixedMessages, $prefixedFailedRules): void {
+                /* @phpstan-ignore-next-line */
+                $this->messages = new MessageBag($prefixedMessages);
+                /* @phpstan-ignore-next-line */
+                $this->failedRules = $prefixedFailedRules;
+            };
+            $rewriter->call($validator);
+            return $validator;
+        }
+
+        $wrapped = $this->validationFactory->make([], []);
+        foreach ($prefixedMessages as $key => $messages) {
+            foreach ($messages as $message) {
+                $wrapped->errors()->add($key, $message);
+            }
+        }
+        return $wrapped;
     }
 }

@@ -242,8 +242,8 @@ class CoreMiddlewareAspectInjectionTest extends AbstractTestCase
         Context::set(ServerRequestInterface::class, $request);
 
         $dtoValidation = m::mock(DtoValidation::class);
-        $this->expectValidation($dtoValidation, AspectInjectDto::class, $body[0]);
-        $this->expectValidation($dtoValidation, AspectInjectDto::class, $body[1]);
+        $this->expectValidation($dtoValidation, AspectInjectDto::class, $body[0], '0');
+        $this->expectValidation($dtoValidation, AspectInjectDto::class, $body[1], '1');
 
         $aspect = new CoreMiddlewareAspect($this->makeContainer($dtoValidation), $manager);
         $injections = $aspect->process($this->makePjp(
@@ -507,8 +507,8 @@ class CoreMiddlewareAspectInjectionTest extends AbstractTestCase
         Context::set(ServerRequestInterface::class, $request);
 
         $dtoValidation = m::mock(DtoValidation::class);
-        $this->expectValidation($dtoValidation, AspectAliasDto::class, ['user_name' => 'first']);
-        $this->expectValidation($dtoValidation, AspectAliasDto::class, ['user_name' => 'second']);
+        $this->expectValidation($dtoValidation, AspectAliasDto::class, ['user_name' => 'first'], '0');
+        $this->expectValidation($dtoValidation, AspectAliasDto::class, ['user_name' => 'second'], '1');
         $aspect = new CoreMiddlewareAspect($this->makeContainer($dtoValidation), $manager);
 
         $injections = $aspect->process($this->makePjp(
@@ -684,8 +684,8 @@ class CoreMiddlewareAspectInjectionTest extends AbstractTestCase
         Context::set(ServerRequestInterface::class, $request);
 
         $dtoValidation = m::mock(DtoValidation::class);
-        $this->expectValidation($dtoValidation, AspectInterfaceArrayDto::class, $body[0]);
-        $this->expectValidation($dtoValidation, AspectInterfaceArrayDto::class, $body[1]);
+        $this->expectValidation($dtoValidation, AspectInterfaceArrayDto::class, $body[0], '0');
+        $this->expectValidation($dtoValidation, AspectInterfaceArrayDto::class, $body[1], '1');
 
         $mapper = Mapper::getJsonMapper();
         $mapper->classMap[AspectArrayInterface::class] = AspectInterfaceArrayDto::class;
@@ -740,7 +740,7 @@ class CoreMiddlewareAspectInjectionTest extends AbstractTestCase
         $request->shouldReceive('getParsedBody')->andReturn([[['name' => 'a', 'age' => 1]]]);
         Context::set(ServerRequestInterface::class, $request);
         $dtoValidation = m::mock(DtoValidation::class);
-        $this->expectValidation($dtoValidation, AspectInjectDto::class, ['name' => 'a', 'age' => 1]);
+        $this->expectValidation($dtoValidation, AspectInjectDto::class, ['name' => 'a', 'age' => 1], '0.0');
         $aspect = new CoreMiddlewareAspect($this->makeContainer($dtoValidation), $manager);
 
         $injections = $aspect->process($this->makePjp(
@@ -887,10 +887,41 @@ class CoreMiddlewareAspectInjectionTest extends AbstractTestCase
         $this->assertSame(7, $injections[0]->age);
     }
 
+    public function testTopLevelArrayPassesIndexPrefix(): void
+    {
+        $manager = $this->makeManager();
+        $manager->setMethodParameters(AspectValidNestedArrayController::class, 'handle');
+        $manager->scanClassMethodParam(AspectValidNestedArrayController::class, 'handle');
+
+        $request = m::mock(ServerRequestInterface::class);
+        $request->shouldReceive('getParsedBody')->andReturn([
+            [['name' => 'a', 'age' => 1], ['name' => 'b', 'age' => 2]],
+        ]);
+        Context::set(ServerRequestInterface::class, $request);
+
+        $dtoValidation = m::mock(DtoValidation::class);
+        $this->expectValidation($dtoValidation, AspectInjectDto::class, ['name' => 'a', 'age' => 1], '0.0');
+        $this->expectValidation($dtoValidation, AspectInjectDto::class, ['name' => 'b', 'age' => 2], '0.1');
+
+        $aspect = new CoreMiddlewareAspect($this->makeContainer($dtoValidation), $manager);
+        $injections = $aspect->process($this->makePjp(
+            null,
+            [$this->makeDefinition('array', 'items')],
+            AspectValidNestedArrayController::class . '::handle',
+            []
+        ));
+
+        $this->assertSame('b', $injections[0][0][1]->name);
+    }
+
     // ---------------- 工具方法 ----------------
 
-    private function expectValidation(m\MockInterface $mock, string $className, array $data): void
+    private function expectValidation(m\MockInterface $mock, string $className, array $data, ?string $pathPrefix = null): void
     {
+        if ($pathPrefix !== null) {
+            $mock->shouldReceive('validate')->once()->with($className, $data, $pathPrefix);
+            return;
+        }
         $mock->shouldReceive('validate')->once()->with($className, $data);
     }
 

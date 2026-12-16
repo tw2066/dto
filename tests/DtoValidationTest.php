@@ -888,8 +888,9 @@ class DtoValidationTest extends AbstractTestCase
             $dtoValidation->validate(ValidationRecursiveNodeDto::class, $data);
             $this->fail('Expected ValidationException was not thrown.');
         } catch (ValidationException $e) {
-            $this->assertArrayHasKey('data', $e->errors());
-            $this->assertStringContainsString('DTO validation nesting too deep (max 100)', $e->errors()['data'][0]);
+            $expectedKey = implode('.', array_fill(0, 101, 'child'));
+            $this->assertArrayHasKey($expectedKey, $e->errors());
+            $this->assertStringContainsString('DTO validation nesting too deep (max 100)', $e->errors()[$expectedKey][0]);
         }
     }
 
@@ -909,8 +910,83 @@ class DtoValidationTest extends AbstractTestCase
             $dtoValidation->validate(ValidationRecursiveNodeDto::class, $data);
             $this->fail('Expected ValidationException was not thrown.');
         } catch (ValidationException $e) {
-            $this->assertArrayHasKey('data', $e->errors());
-            $this->assertStringContainsString('DTO validation nesting too deep (max 100)', $e->errors()['data'][0]);
+            $expectedKey = implode('.', array_fill(0, 101, 'children.0'));
+            $this->assertArrayHasKey($expectedKey, $e->errors());
+            $this->assertStringContainsString('DTO validation nesting too deep (max 100)', $e->errors()[$expectedKey][0]);
+        }
+    }
+
+    public function testNestedObjectErrorKeyIncludesParentPath(): void
+    {
+        $this->prepareRules(ValidationChildDto::class, 'x');
+        $propertyManager = $this->makePropertyManager();
+        $propertyManager->scanClassProperties(ValidationNoRuleParentDto::class);
+        $dtoValidation = $this->makeDtoValidation($propertyManager);
+
+        try {
+            $dtoValidation->validate(ValidationNoRuleParentDto::class, ['child' => ['x' => '']]);
+            $this->fail('Expected ValidationException was not thrown.');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('child.x', $e->errors());
+            $this->assertArrayNotHasKey('x', $e->errors());
+            $this->assertArrayHasKey('child.x', $e->validator->failed());
+        }
+    }
+
+    public function testNestedArrayErrorKeyIncludesFieldAndIndex(): void
+    {
+        $this->prepareRules(ValidationChildDto::class, 'x');
+        $propertyManager = $this->makePropertyManager();
+        $propertyManager->scanClassProperties(ValidationArrayParentDto::class);
+        $dtoValidation = $this->makeDtoValidation($propertyManager);
+
+        try {
+            $dtoValidation->validate(ValidationArrayParentDto::class, [
+                'name' => 'parent',
+                'children' => [
+                    ['x' => 'ok'],
+                    ['x' => ''],
+                ],
+            ]);
+            $this->fail('Expected ValidationException was not thrown.');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('children.1.x', $e->errors());
+            $this->assertArrayNotHasKey('x', $e->errors());
+            $this->assertArrayHasKey('children.1.x', $e->validator->failed());
+        }
+    }
+
+    public function testMultiDimensionalNestedArrayErrorKeyIncludesFullPath(): void
+    {
+        $this->prepareRules(ValidationChildDto::class, 'x');
+        $propertyManager = $this->makePropertyManager();
+        $propertyManager->scanClassProperties(ValidationMultiArrayParentDto::class);
+        $dtoValidation = $this->makeDtoValidation($propertyManager);
+
+        try {
+            $dtoValidation->validate(ValidationMultiArrayParentDto::class, [
+                'groups' => [
+                    [['x' => 'ok'], ['x' => '']],
+                ],
+            ]);
+            $this->fail('Expected ValidationException was not thrown.');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('groups.0.1.x', $e->errors());
+            $this->assertArrayHasKey('groups.0.1.x', $e->validator->failed());
+        }
+    }
+
+    public function testExplicitPathPrefixAppliedForRootDto(): void
+    {
+        $this->prepareRules(ValidationChildDto::class, 'x');
+        $dtoValidation = $this->makeDtoValidation();
+
+        try {
+            $dtoValidation->validate(ValidationChildDto::class, ['x' => ''], '2');
+            $this->fail('Expected ValidationException was not thrown.');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('2.x', $e->errors());
+            $this->assertArrayHasKey('2.x', $e->validator->failed());
         }
     }
 

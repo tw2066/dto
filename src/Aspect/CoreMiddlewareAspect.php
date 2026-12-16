@@ -159,6 +159,7 @@ class CoreMiddlewareAspect
         ?DtoValidation $validation,
         MappingContext $context,
         bool $resolveInterface,
+        string $pathPrefix = '',
     ): array {
         $result = [];
         foreach ($value as $key => $item) {
@@ -166,9 +167,10 @@ class CoreMiddlewareAspect
                 $result[$key] = null;
                 continue;
             }
+            $itemPrefix = $pathPrefix === '' ? (string) $key : $pathPrefix . '.' . $key;
             if ($remainingDepth > 1) {
                 $result[$key] = is_array($item) || is_object($item)
-                    ? $this->mapArrayParameterItems($className, $remainingDepth - 1, $item, $validation, $context, $resolveInterface)
+                    ? $this->mapArrayParameterItems($className, $remainingDepth - 1, $item, $validation, $context, $resolveInterface, $itemPrefix)
                     : $item;
                 continue;
             }
@@ -180,7 +182,7 @@ class CoreMiddlewareAspect
                 }
             }
             if ($validation !== null) {
-                $validation->validate($resolvedClass, $item);
+                $validation->validate($resolvedClass, $item, $itemPrefix);
             }
             $result[$key] = Mapper::mapWithContext($item, make($resolvedClass), $context);
         }
