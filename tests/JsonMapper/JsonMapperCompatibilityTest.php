@@ -8,8 +8,9 @@ use BadMethodCallException;
 use Error;
 use Hyperf\DTO\Annotation\ArrayType;
 use Hyperf\DTO\Annotation\JSONField;
+use Hyperf\DTO\Exception\DtoException;
+use Hyperf\DTO\Exception\MappingException;
 use Hyperf\DTO\JsonMapper;
-use JsonMapper_Exception;
 use PHPUnit\Framework\TestCase;
 use TypeError;
 use ValueError;
@@ -49,7 +50,7 @@ class JsonMapperCompatibilityTest extends TestCase
         }
     }
 
-    public function testInvalidUnionValuesThrowJsonMapperExceptionInsteadOfTypeError(): void
+    public function testInvalidUnionValuesThrowMappingExceptionInsteadOfTypeError(): void
     {
         $dto = $this->mapper()->simpleMap(['value' => 5], new CompatibilityUnionPropertyDto());
         // null|int|string 的反射首成员是 string
@@ -58,8 +59,9 @@ class JsonMapperCompatibilityTest extends TestCase
         foreach ([new CompatibilityUnionPropertyDto(), new CompatibilityUnionSetterDto()] as $dto) {
             try {
                 $this->mapper()->simpleMap(['value' => ['x']], $dto);
-                $this->fail('Expected JsonMapper_Exception was not thrown.');
-            } catch (JsonMapper_Exception $e) {
+                $this->fail('Expected MappingException was not thrown.');
+            } catch (MappingException $e) {
+                $this->assertInstanceOf(DtoException::class, $e);
                 $this->assertStringContainsString('cannot be converted to string', $e->getMessage());
             }
         }
@@ -103,8 +105,8 @@ class JsonMapperCompatibilityTest extends TestCase
 
         try {
             $mapper->simpleMap(['children' => [['name' => 'a'], null]], new CompatibilityVariadicParentDto());
-            $this->fail('Expected JsonMapper_Exception was not thrown.');
-        } catch (JsonMapper_Exception $e) {
+            $this->fail('Expected MappingException was not thrown.');
+        } catch (MappingException $e) {
             $this->assertInstanceOf(TypeError::class, $e->getPrevious());
         }
 
@@ -132,8 +134,8 @@ class JsonMapperCompatibilityTest extends TestCase
         foreach ([['status' => 'bad'], ['statuses' => ['bad']]] as $input) {
             try {
                 $this->mapper()->simpleMap($input, new CompatibilityEnumDto());
-                $this->fail('Expected JsonMapper_Exception was not thrown.');
-            } catch (JsonMapper_Exception $e) {
+                $this->fail('Expected MappingException was not thrown.');
+            } catch (MappingException $e) {
                 $this->assertInstanceOf(ValueError::class, $e->getPrevious());
             }
         }
@@ -143,8 +145,8 @@ class JsonMapperCompatibilityTest extends TestCase
     {
         try {
             $this->mapper()->simpleMap(['status' => 'abc'], new CompatibilityIntEnumDto());
-            $this->fail('Expected JsonMapper_Exception was not thrown.');
-        } catch (JsonMapper_Exception $e) {
+            $this->fail('Expected MappingException was not thrown.');
+        } catch (MappingException $e) {
             $this->assertInstanceOf(TypeError::class, $e->getPrevious());
         }
     }
@@ -154,8 +156,8 @@ class JsonMapperCompatibilityTest extends TestCase
         foreach ([new CompatibilityInterfaceDto(), new CompatibilityAbstractDto()] as $dto) {
             try {
                 $this->mapper()->simpleMap(['value' => []], $dto);
-                $this->fail('Expected JsonMapper_Exception was not thrown.');
-            } catch (JsonMapper_Exception $e) {
+                $this->fail('Expected MappingException was not thrown.');
+            } catch (MappingException $e) {
                 $this->assertStringContainsString('concrete class', $e->getMessage());
             }
         }
@@ -206,7 +208,7 @@ class JsonMapperCompatibilityTest extends TestCase
 
     public function testUnsupportedBuiltinTypeThrowsLibraryException(): void
     {
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->expectExceptionMessage('built-in type');
         $this->mapper()->simpleMap(['callback' => ['strlen']], new CompatibilityCallableSetterDto());
     }
@@ -225,8 +227,8 @@ class JsonMapperCompatibilityTest extends TestCase
     {
         try {
             $this->mapper()->simpleMap(['city_new' => 123], new CompatibilityAliasArrayDto());
-            $this->fail('Expected JsonMapper_Exception was not thrown.');
-        } catch (JsonMapper_Exception $e) {
+            $this->fail('Expected MappingException was not thrown.');
+        } catch (MappingException $e) {
             $this->assertStringContainsString('JSON property "city_new"', $e->getMessage());
             $this->assertStringContainsString('CompatibilityAliasArrayDto::$cityArr', $e->getMessage());
             $this->assertStringContainsString(

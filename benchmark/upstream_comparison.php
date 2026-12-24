@@ -7,6 +7,11 @@ use Hyperf\DTO\JsonMapper as DtoJsonMapper;
 
 require dirname(__DIR__) . '/vendor/autoload.php';
 
+if (! class_exists(JsonMapper::class)) {
+    fwrite(STDERR, "netresearch/jsonmapper is not installed. Install it temporarily to run upstream comparison.\n");
+    exit(1);
+}
+
 $options = getopt('', ['iterations::', 'rounds::']);
 $iterations = max(1, (int) ($options['iterations'] ?? 3000));
 $rounds = max(2, (int) ($options['rounds'] ?? 8));
@@ -31,36 +36,36 @@ for ($i = 0; $i < 1000; ++$i) {
 
 $cases = [
     'simple_map' => [
-        static fn (JsonMapper $mapper) => mapDto($mapper, $simpleInput, new UpstreamBenchmarkSimpleDto()),
+        static fn (object $mapper) => mapDto($mapper, $simpleInput, new UpstreamBenchmarkSimpleDto()),
         static fn ($dto) => $dto->name === 'alice' && $dto->age === 30,
         $iterations,
     ],
     'unknown_key_map' => [
-        static fn (JsonMapper $mapper) => mapDto($mapper, $unknownInput, new UpstreamBenchmarkSimpleDto()),
+        static fn (object $mapper) => mapDto($mapper, $unknownInput, new UpstreamBenchmarkSimpleDto()),
         static fn ($dto) => $dto->name === 'alice' && $dto->age === 30,
         $iterations,
     ],
     'setter_map' => [
-        static fn (JsonMapper $mapper) => mapDto($mapper, $setterInput, new UpstreamBenchmarkSetterDto()),
+        static fn (object $mapper) => mapDto($mapper, $setterInput, new UpstreamBenchmarkSetterDto()),
         static fn ($dto) => $dto->getName() === 'setter',
         $iterations,
     ],
     'nested_object_map' => [
-        static fn (JsonMapper $mapper) => mapDto($mapper, $nestedInput, new UpstreamBenchmarkNestedDto()),
+        static fn (object $mapper) => mapDto($mapper, $nestedInput, new UpstreamBenchmarkNestedDto()),
         static fn ($dto) => $dto->child?->name === 'child'
             && $dto->child->age === 3
             && $dto->note === 'nested',
         $iterations,
     ],
     'object_array_map' => [
-        static fn (JsonMapper $mapper) => mapDto($mapper, $objectArrayInput, new UpstreamBenchmarkObjectArrayDto()),
+        static fn (object $mapper) => mapDto($mapper, $objectArrayInput, new UpstreamBenchmarkObjectArrayDto()),
         static fn ($dto) => count($dto->items) === 2
             && $dto->items[0]->name === 'first'
             && $dto->items[1]->age === 2,
         $iterations,
     ],
     'batch_1000_map' => [
-        static fn (JsonMapper $mapper) => $mapper->mapArray($batchInput, [], UpstreamBenchmarkSimpleDto::class),
+        static fn (object $mapper) => $mapper->mapArray($batchInput, [], UpstreamBenchmarkSimpleDto::class),
         static fn ($items) => count($items) === 1000 && $items[999]->age === 999,
         max(1, intdiv($iterations, 100)),
     ],
@@ -138,7 +143,7 @@ echo json_encode([
     'cases' => $results,
 ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), PHP_EOL;
 
-function mapDto(JsonMapper $mapper, array $input, object $dto): object
+function mapDto(object $mapper, array $input, object $dto): object
 {
     if ($mapper instanceof DtoJsonMapper) {
         return $mapper->simpleMap($input, $dto);

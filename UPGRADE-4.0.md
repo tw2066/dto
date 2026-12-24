@@ -49,14 +49,23 @@ public string $userName;
 
 升级到 4.0 后，建议清理并重新生成 `runtime/container/proxy/` 中的 DTO 代理。代理缓存只检查文件是否存在及源文件 mtime，不再检查生成器版本标记，因此旧代理不会仅因版本不同而自动失效。
 
+### 6. 移除 `netresearch/jsonmapper` 依赖与异常变更
+
+`tangwei/dto` 不再依赖 `netresearch/jsonmapper`，`Hyperf\DTO\JsonMapper` 改为独立实现（不再继承全局 `\JsonMapper`）：
+
+- **映射异常统一迁移**：原 `JsonMapper_Exception` 全部替换为 `Hyperf\DTO\Exception\MappingException`（继承自 `Hyperf\DTO\Exception\DtoException`）。业务代码或全局异常处理器中如有 `catch (\JsonMapper_Exception)`，需改为 `catch (MappingException)` 或 `catch (DtoException)`。
+- **不再满足 `\JsonMapper` 类型约束**：若业务代码存在 `\JsonMapper` 参数类型声明或 `$mapper instanceof \JsonMapper` 判断，请改为 `Hyperf\DTO\JsonMapper`。
+- **移除已失效的上游属性与方法**：`bExceptionOnUndefinedProperty`、`bExceptionOnMissingData`、`bRemoveUndefinedAttributes`、`undefinedPropertyHandler`、`postMappingMethod`、`postMappingMethodArguments` 及 `setLogger()` 已彻底移除，需清理旧代码中的残留调用或赋值。
+- **独立使用上游包的业务需显式声明依赖**：若业务代码直接 `new \JsonMapper()` 且此前仅依赖传递安装，请在项目自身的 `composer.json` 中显式引入 `netresearch/jsonmapper`。
+
 ## 保留的行为
 
-- PHP >= 8.1、Hyperf 3.1/3.2 和 JsonMapper 6 的依赖约束不变。
-- JsonMapper 的 classMap、class factory、strict null 和 visibility 配置继续有效；missing-data、remove-undefined、postMapping 和 unknown-property handler 不再参与 DTO 映射。
+- PHP >= 8.1 和 Hyperf 3.1/3.2 的依赖约束不变；已移除 `netresearch/jsonmapper` 依赖，映射引擎由 `Hyperf\DTO\JsonMapper` 独立实现。
+- `Hyperf\DTO\JsonMapper` 的 `bEnforceMapType`、`bStrictObjectTypeChecking`、`bStrictNullTypes`、`bStrictNullTypesInArrays`、`bIgnoreVisibility`、`classMap` 和 `classFactories` 配置继续有效。
 - setter、缩写 setter、继承属性、枚举、ArrayType/docblock、对象数组及 null 元素继续支持；输入键仅接受字段主键。
 - 未知字段直接忽略且不记录日志，不为用户原始键建立进程级缓存。
 - 单节点最多 1024 个输入键，整棵映射树最多 65536 个输入键，最大嵌套深度 100。
-- 嵌套字段未传入或为 null 时跳过递归验证；空数组表示的嵌套对象仍执行子类规则，对象数组中的 null 元素跳过递归验证。普通对象数组与 `mapArray()` 继续保留 null 元素；写入不接受 null 的 variadic setter 时抛出 `JsonMapper_Exception`，不泄漏 PHP `TypeError`。
+- 嵌套字段未传入或为 null 时跳过递归验证；空数组表示的嵌套对象仍执行子类规则，对象数组中的 null 元素跳过递归验证。普通对象数组与 `mapArray()` 继续保留 null 元素；写入不接受 null 的 variadic setter 时抛出 `MappingException`，不泄漏 PHP `TypeError`。
 - `Mapper::map(null, $dto)` 返回默认 DTO；未安装验证器时，`DtoValidation::validate()` 在解析输入前直接 no-op，不触发输入类型或 key 预算异常。
 - `Confirmed` 的确认字段遵循主字段 `primaryKey`，例如主键 `password` 对应 `password_confirmation`；验证器直接读取原始输入中的主字段和确认字段。
 - `#[Valid]` 数组参数支持标量元素数组和多维 DTO 数组；空数组直接返回，标量元素数组保持原值，多维 DTO 数组按叶子元素验证和映射。
@@ -76,5 +85,5 @@ public string $userName;
 2. 嵌套 DTO、DTO 数组、setter 声明的数组元素类型。
 3. 跨字段规则、`customKey`、非主键输入及未知字段忽略规则。
 4. 清理并重建代理后的启动扫描和响应序列化。
-5. 业务既有 Mapper 扩展配置及关键请求的回归测试。
+5. 业务既有 Mapper 扩展配置、全局异常处理器中对 `MappingException` / `DtoException` 的捕获及关键请求的回归测试。
 6. 联合类型字段：确认映射/文档按第一个成员处理；需要多态时改为具体 DTO + 判别字段。

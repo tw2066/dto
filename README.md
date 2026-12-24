@@ -593,9 +593,9 @@ $response = Mapper::copyProperties($model, new UserResponse());
 
 - `Mapper::map()` 内部调用 `JsonMapper::simpleMap()`；`JsonMapper::map()` 已禁用，调用会抛 `BadMethodCallException`，请统一使用 `Mapper` 门面或 `simpleMap()`
 - 第二个参数类型是 `object`，必须传已实例化的对象，不能传类名字符串
-- 输入为标量时抛 `Hyperf\DTO\Exception\DtoException`；字段写入失败（例如 `null` 写入非 nullable 属性）抛 `JsonMapper_Exception`
+- 输入为标量时抛 `Hyperf\DTO\Exception\DtoException`；字段写入失败（例如 `null` 写入非 nullable 属性）抛 `Hyperf\DTO\Exception\MappingException`（继承自 `DtoException`）
 - `Mapper` 使用的共享实例默认关闭了严格模式（`bEnforceMapType`、`bStrictNullTypes`、`bStrictNullTypesInArrays` 均为 `false`），因此允许数组输入、`null` 处理更宽松。需要配置 `classMap` / `classFactories` 时可通过 `Mapper::getJsonMapper()` 获取该实例；它与 HTTP/RPC 映射共享，配置对所有经 `Mapper` 的映射生效
-- 单节点输入最多 1024 个键，整棵树累计最多 65536 个键，嵌套深度最大 100，超限抛 `JsonMapper_Exception`
+- 单节点输入最多 1024 个键，整棵树累计最多 65536 个键，嵌套深度最大 100，超限抛 `Hyperf\DTO\Exception\MappingException`
 
 ### 响应字段名转换
 
@@ -734,7 +734,7 @@ class ValidationExceptionHandler extends ExceptionHandler
 DTO 属性的联合类型（如 `FooA|FooB`、`DateTime|string`）统一按**第一个成员的单类型**处理：文档、验证、映射使用同一个类型。
 
 - `FooA|FooB` → `FooA`，无论 wide/无类型 setter、无 setter 还是联合类型 setter；`FooB` 的字段不会保留。
-- `DateTime|string` → `DateTime`；字符串输入按 `DateTime` 处理，可能抛出 `JsonMapper_Exception`。
+- `DateTime|string` → `DateTime`；字符串输入按 `DateTime` 处理，可能抛出 `Hyperf\DTO\Exception\MappingException`。
 - `int|string` 的反射首成员是 `string`，输入 `5` 会转成 `'5'`。
 - “第一个成员”以 PHP `ReflectionUnionType::getTypes()` 为准：类成员排在内置类型之前，类与类之间按声明顺序。
 - 原生联合类型的文档/验证与映射一致；`classMap` callable/标量目标和未配置 `classMap` 的接口属性仍是已知差异。

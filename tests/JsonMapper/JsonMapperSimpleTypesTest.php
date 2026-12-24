@@ -5,8 +5,8 @@ declare(strict_types=1);
 namespace HyperfTest\DTO\JsonMapper;
 
 use DateTime;
+use Hyperf\DTO\Exception\MappingException;
 use Hyperf\DTO\JsonMapper;
-use JsonMapper_Exception;
 use PHPUnit\Framework\TestCase;
 use stdClass;
 
@@ -127,7 +127,7 @@ class JsonMapperSimpleTypesTest extends TestCase
         $mapper = new JsonMapper();
         $mapper->bEnforceMapType = false;
 
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->expectExceptionMessage(
             'JSON property "str" in class "' . UpstreamScalarDto::class . '" must not be NULL'
         );
@@ -145,7 +145,7 @@ class JsonMapperSimpleTypesTest extends TestCase
     public function testScalarPropertyRejectsObjectValue(): void
     {
         // 标量目标只接受 flat 输入；对象不能隐式转成 int。
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->expectExceptionMessage(
             'JSON property "value" in class "' . SimpleIntPropertyDto::class
             . '" is of type object and cannot be converted to int'
@@ -203,7 +203,7 @@ class JsonMapperSimpleTypesTest extends TestCase
     public function testUnionPropertyWithWideSetterUsesFirstMemberForScalarUnion(): void
     {
         // 首成员是 DateTime，字符串会按 DateTime 目标处理并抛映射异常
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->mapper()->simpleMap(['value' => '2026-01-01'], new UnionFirstDateDto());
     }
 

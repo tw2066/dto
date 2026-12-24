@@ -6,9 +6,9 @@ namespace HyperfTest\DTO\JsonMapper;
 
 use DateTime;
 use Hyperf\DTO\Exception\DtoException;
+use Hyperf\DTO\Exception\MappingException;
 use Hyperf\DTO\JsonMapper;
 use InvalidArgumentException;
-use JsonMapper_Exception;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -71,7 +71,7 @@ class JsonMapperObjectsTest extends TestCase
 
     public function testDateTimeRejectsScalarUnderStrictObjectTypeChecking(): void
     {
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->expectExceptionMessage(
             'JSON property "datetime" in class "' . UpstreamObjectDateTimeDto::class
             . '" must be an object of type DateTime, string given'
@@ -92,7 +92,7 @@ class JsonMapperObjectsTest extends TestCase
         $mapper = new JsonMapper();
         $mapper->bEnforceMapType = false;
 
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->expectExceptionMessage(
             'JSON property "plain" in class "' . UpstreamObjectParentDto::class . '" must not be NULL'
         );

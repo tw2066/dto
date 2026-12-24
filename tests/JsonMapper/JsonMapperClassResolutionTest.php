@@ -6,8 +6,8 @@ namespace HyperfTest\DTO\JsonMapper;
 
 use DateTime;
 use Hyperf\DTO\Exception\DtoException;
+use Hyperf\DTO\Exception\MappingException;
 use Hyperf\DTO\JsonMapper;
-use JsonMapper_Exception;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
@@ -134,7 +134,7 @@ class JsonMapperClassResolutionTest extends TestCase
         $mapper = $this->mapper();
         $mapper->classMap[UpstreamResolvePlain::class] = static fn () => '';
 
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->expectExceptionMessage('Empty type at property "' . UpstreamResolveDto::class . '::$value"');
 
         $mapper->simpleMap(['value' => ['pStr' => 'x']], new UpstreamResolveDto());
@@ -148,7 +148,7 @@ class JsonMapperClassResolutionTest extends TestCase
         $mapper = $this->mapper();
         $mapper->classMap[UpstreamResolvePlain::class] = static fn () => 'int|string';
 
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->expectExceptionMessage('Cannot decide which of the union types shall be used: int|string');
 
         $mapper->simpleMap(['value' => ['pStr' => 'x']], new UpstreamResolveDto());
