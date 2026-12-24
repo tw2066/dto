@@ -18,7 +18,7 @@ class DtoCommon extends JsonMapper
     {
         if ($rprop->hasType()) {
             $rPropType = $rprop->getType();
-            $propTypeName = $this->stringifyReflectionType($rPropType);
+            $propTypeName = $this->stringifyReflectionType($rPropType, $rprop->getDeclaringClass());
             if ($this->isSimpleType($propTypeName)) {
                 return $propTypeName;
             }

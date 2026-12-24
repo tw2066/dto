@@ -57,8 +57,8 @@ class JsonMapperInspectPropertyTest extends AbstractTestCase
         [, $accessor, $type] = $this->inspect(InspectSetterDocblockDto::class, 'list');
 
         $this->assertInstanceOf(ReflectionMethod::class, $accessor);
-        // setter @param 走正则解析返回原文，不做命名空间解析
-        $this->assertSame('Address[]', $type);
+        // setter @param 复用 phpdocumentor 命名空间解析与类型归一化
+        $this->assertSame('\HyperfTest\DTO\Request\Address[]', $type);
     }
 
     public function testSetterWithoutTypeAndDocblockReturnsNullType(): void

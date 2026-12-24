@@ -20,14 +20,25 @@ use InvalidArgumentException;
 use phpDocumentor\Reflection\DocBlock\Tags\Param;
 use phpDocumentor\Reflection\DocBlock\Tags\Var_;
 use phpDocumentor\Reflection\DocBlockFactory;
+use phpDocumentor\Reflection\PseudoType;
+use phpDocumentor\Reflection\PseudoTypes\OffsetAccess;
 use phpDocumentor\Reflection\Type;
 use phpDocumentor\Reflection\Types\AbstractList;
+use phpDocumentor\Reflection\Types\Callable_;
 use phpDocumentor\Reflection\Types\Compound;
 use phpDocumentor\Reflection\Types\Context;
 use phpDocumentor\Reflection\Types\ContextFactory;
+use phpDocumentor\Reflection\Types\Intersection;
 use phpDocumentor\Reflection\Types\Mixed_;
+use phpDocumentor\Reflection\Types\Never_;
 use phpDocumentor\Reflection\Types\Null_;
 use phpDocumentor\Reflection\Types\Nullable;
+use phpDocumentor\Reflection\Types\Parent_;
+use phpDocumentor\Reflection\Types\Resource_;
+use phpDocumentor\Reflection\Types\Self_;
+use phpDocumentor\Reflection\Types\Static_;
+use phpDocumentor\Reflection\Types\This;
+use phpDocumentor\Reflection\Types\Void_;
 use ReflectionAttribute;
 use ReflectionClass;
 use ReflectionIntersectionType;
@@ -260,14 +271,14 @@ class JsonMapper
         }
         foreach ($block->getTags() as $tag) {
             if ($tag instanceof Var_) {
-                $normalized = $this->normalizeDocblockType($tag->getType());
+                $normalized = $this->normalizeDocblockType($tag->getType(), $declaringClass, $rc);
                 if ($normalized !== null) {
                     $annotations[$tag->getName()][] = $normalized;
                 }
             } elseif ($tag instanceof Param) {
                 // 构造器 @param 是提升属性与无 @var 属性的类型回退来源，
                 // 保留变量名供 inspectProperty 按属性名匹配。
-                $normalized = $this->normalizeDocblockType($tag->getType());
+                $normalized = $this->normalizeDocblockType($tag->getType(), $declaringClass, $rc);
                 $variableName = $tag->getVariableName();
                 if ($normalized !== null && $variableName !== null) {
                     $annotations[$tag->getName()][] = $normalized . ' $' . $variableName;
@@ -474,14 +485,26 @@ class JsonMapper
         return implode('|', $parts);
     }
 
-    protected function stringifyReflectionType(ReflectionType $type): string
+    protected function stringifyReflectionType(ReflectionType $type, ?ReflectionClass $declaringClass = null): string
     {
         if ($type instanceof ReflectionNamedType) {
-            return ($type->isBuiltin() ? '' : '\\') . $type->getName();
+            $name = $type->getName();
+            if (! $type->isBuiltin() && $declaringClass !== null) {
+                if ($name === 'self') {
+                    return '\\' . $declaringClass->getName();
+                }
+                if ($name === 'parent') {
+                    $parent = $declaringClass->getParentClass();
+                    if ($parent instanceof ReflectionClass) {
+                        return '\\' . $parent->getName();
+                    }
+                }
+            }
+            return ($type->isBuiltin() ? '' : '\\') . $name;
         }
         if ($type instanceof ReflectionUnionType || $type instanceof ReflectionIntersectionType) {
             return implode('|', array_map(
-                fn (ReflectionType $member): string => $this->stringifyReflectionType($member),
+                fn (ReflectionType $member): string => $this->stringifyReflectionType($member, $declaringClass),
                 $type->getTypes()
             ));
         }
@@ -681,12 +704,14 @@ class JsonMapper
                 && ($rmeth->isPublic() || $this->bIgnoreVisibility)
             ) {
                 $isNullable = false;
+                $hasExplicitNullableType = false;
                 $rparams = $rmeth->getParameters();
                 if (count($rparams) > 0) {
                     $isNullable = $rparams[0]->allowsNull();
                     $ptype = $rparams[0]->getType();
                     if ($ptype !== null) {
-                        $typeName = $this->stringifyReflectionType($ptype);
+                        $hasExplicitNullableType = $ptype->allowsNull();
+                        $typeName = $this->stringifyReflectionType($ptype, $rmeth->getDeclaringClass());
                         if ($typeName === 'iterable') {
                             $typeName = 'array';
                         }
@@ -702,21 +727,15 @@ class JsonMapper
                     }
                 }
 
-                $docblock = $rmeth->getDocComment();
-                $annotations = static::parseAnnotations((string) $docblock);
-
-                if (! isset($annotations['param'][0])) {
+                $type = $this->normalizeSetterDocblockType($rmeth, $rc);
+                if ($type === null) {
                     return [true, $rmeth, null, $isNullable];
-                }
-                [$type] = explode(' ', trim($annotations['param'][0]));
-                if (str_contains($type, '|')) {
-                    $type = $this->normalizeSetterDocblockType($rmeth);
                 }
                 return [
                     true,
                     $rmeth,
                     $this->variadicElementType($rmeth, $type),
-                    $type === null ? $isNullable : $this->isNullable($type),
+                    $hasExplicitNullableType || $this->isNullable($type),
                 ];
             }
         }
@@ -751,7 +770,7 @@ class JsonMapper
                     // if there's a scalar type being defined
                     if ($rprop->hasType()) {
                         $rPropType = $rprop->getType();
-                        $propTypeName = $this->stringifyReflectionType($rPropType);
+                        $propTypeName = $this->stringifyReflectionType($rPropType, $class);
                         if ($propTypeName === 'iterable') {
                             $propTypeName = 'array';
                         }
@@ -1008,6 +1027,10 @@ class JsonMapper
         $isNullable = $this->isNullable($class);
         $class = $this->removeNullable($class);
         $originalClass = $class;
+        $hasClassMap = $this->classMap !== [];
+        if (! $hasClassMap && ($originalClass === 'array' || $originalClass === 'object' || $originalClass === 'mixed')) {
+            return $this->mapUntypedArrayElements($data, $array, $originalClass, $parentKey, $isNullable);
+        }
         foreach ($data as $key => $jvalue) {
             if ($jvalue === null && ! $isNullable && $this->bStrictNullTypesInArrays) {
                 throw new MappingException(
@@ -1015,7 +1038,7 @@ class JsonMapper
                 );
             }
 
-            $class = $this->classMap === [] ? $originalClass : $this->getMappedType($originalClass, $jvalue);
+            $class = $hasClassMap ? $this->getMappedType($originalClass, $jvalue) : $originalClass;
             if ($class === null) {
                 $array[$key] = $jvalue;
             } elseif ($this->isArrayOfType($class)) {
@@ -1031,9 +1054,13 @@ class JsonMapper
             } elseif ($this->isFlatType(gettype($jvalue))) {
                 if ($jvalue === null) {
                     $array[$key] = null;
-                } elseif ($this->isSimpleType($class)) {
+                } elseif ($this->isFlatType($class)) {
                     settype($jvalue, $class);
                     $array[$key] = $jvalue;
+                } elseif ($class === 'mixed') {
+                    $array[$key] = $jvalue;
+                } elseif ($class === 'array' || $class === 'object') {
+                    $this->assertArrayElement($jvalue, $class, $parentKey, $key);
                 } elseif ($this->bStrictObjectTypeChecking
                     && ! is_subclass_of($class, BackedEnum::class)
                     && ! $this->getClassFactory($class)
@@ -1050,6 +1077,14 @@ class JsonMapper
                     'JSON property "' . ($parentKey !== '' ? $parentKey : '?') . '" is an array of type "'
                     . $class . '" but contained a value of type "' . gettype($jvalue) . '"'
                 );
+            } elseif ($hasClassMap && ($class === 'array' || $class === 'object' || $class === 'mixed')) {
+                if ($class === 'array') {
+                    $array[$key] = is_array($jvalue) ? $jvalue : (array) $jvalue;
+                } elseif ($class === 'object') {
+                    $array[$key] = is_object($jvalue) ? $jvalue : (object) $jvalue;
+                } else {
+                    $array[$key] = $jvalue;
+                }
             } elseif (is_a($class, 'ArrayObject', true)) {
                 $this->assertArrayElement($jvalue, $class, $parentKey, $key);
                 $array[$key] = $this->mapArrayInternal(
@@ -1068,6 +1103,42 @@ class JsonMapper
                     $context,
                     $depth + 1
                 );
+            }
+        }
+        return $array;
+    }
+
+    /**
+     * array<array> / array<object> / array<mixed> 元素快速路径，避免污染标量与对象数组热循环。
+     */
+    private function mapUntypedArrayElements(
+        array|object $data,
+        mixed $array,
+        string $elementType,
+        string $parentKey,
+        bool $isNullable,
+    ): mixed {
+        foreach ($data as $key => $jvalue) {
+            if ($jvalue === null) {
+                if (! $isNullable && $this->bStrictNullTypesInArrays) {
+                    throw new MappingException(
+                        'JSON property "' . ($parentKey !== '' ? $parentKey : '?') . '[' . $key . ']" must not be NULL'
+                    );
+                }
+                $array[$key] = null;
+                continue;
+            }
+            if ($elementType === 'mixed') {
+                $array[$key] = $jvalue;
+            } elseif ($elementType === 'array') {
+                $this->assertArrayElement($jvalue, 'array', $parentKey, $key);
+                $array[$key] = is_array($jvalue) ? $jvalue : (array) $jvalue;
+            } elseif (is_object($jvalue)) {
+                $array[$key] = $jvalue;
+            } elseif (is_array($jvalue)) {
+                $array[$key] = (object) $jvalue;
+            } else {
+                $this->assertArrayElement($jvalue, 'object', $parentKey, $key);
             }
         }
         return $array;
@@ -1165,27 +1236,38 @@ class JsonMapper
     }
 
     /**
-     * setter 的可空联合类型与属性变量注解共用同一套 DocBlock 类型归一化规则。
+     * setter 的 @param 注解与属性 @var 共用同一套 DocBlock 类型归一化与命名空间解析规则。
      */
-    private function normalizeSetterDocblockType(ReflectionMethod $method): ?string
+    private function normalizeSetterDocblockType(ReflectionMethod $method, ReflectionClass $targetClass): ?string
     {
         $docblock = $method->getDocComment();
         if (! is_string($docblock)) {
             return null;
         }
         $this->docBlockFactory ??= DocBlockFactory::createInstance();
+        $declaringClass = $method->getDeclaringClass();
         try {
             $block = $this->docBlockFactory->create(
                 $docblock,
-                $this->getDocBlockContext($method->getDeclaringClass())
+                $this->getDocBlockContext($declaringClass)
             );
         } catch (Throwable) {
             return null;
         }
+        $params = $method->getParameters();
+        $firstParamName = $params !== [] ? $params[0]->getName() : null;
+        $firstTag = null;
         foreach ($block->getTags() as $tag) {
-            if ($tag instanceof Param) {
-                return $this->normalizeDocblockType($tag->getType());
+            if (! $tag instanceof Param) {
+                continue;
             }
+            $firstTag ??= $tag;
+            if ($firstParamName !== null && $tag->getVariableName() === $firstParamName) {
+                return $this->normalizeDocblockType($tag->getType(), $declaringClass, $targetClass);
+            }
+        }
+        if ($firstTag !== null) {
+            return $this->normalizeDocblockType($firstTag->getType(), $declaringClass, $targetClass);
         }
         return null;
     }
@@ -1207,13 +1289,18 @@ class JsonMapper
 
     /**
      * 将 docblock 类型归一为 JsonMapper 可消费的字符串。
-     * 支持 nullable、仅含一个非 null 类型的联合类型及 list/array 泛型；
-     * 多类型联合、可空数组元素和无法确定的泛型返回 null，由调用方回退到反射类型。
+     * 支持 nullable、仅含一个非 null 类型的联合类型、list/array 泛型、
+     * self/static/parent 与常见 PHPStan/Psalm 伪类型归约；
+     * 多类型联合、交集、可空数组元素、不可映射内置类型和无法确定的泛型返回 null，
+     * 由调用方回退到反射类型。
      */
-    private function normalizeDocblockType(Type $type): ?string
-    {
+    private function normalizeDocblockType(
+        Type $type,
+        ?ReflectionClass $declaringClass = null,
+        ?ReflectionClass $targetClass = null,
+    ): ?string {
         if ($type instanceof Nullable) {
-            $normalized = $this->normalizeDocblockType($type->getActualType());
+            $normalized = $this->normalizeDocblockType($type->getActualType(), $declaringClass, $targetClass);
             return $normalized === null ? null : '?' . ltrim($normalized, '?');
         }
         if ($type instanceof Compound) {
@@ -1233,7 +1320,7 @@ class JsonMapper
             if (count($nonNullTypes) !== 1) {
                 return null;
             }
-            $normalized = $this->normalizeDocblockType($nonNullTypes[0]);
+            $normalized = $this->normalizeDocblockType($nonNullTypes[0], $declaringClass, $targetClass);
             if ($normalized === null) {
                 return null;
             }
@@ -1244,11 +1331,44 @@ class JsonMapper
             if ($valueType instanceof Mixed_) {
                 return 'array';
             }
-            $normalized = $this->normalizeDocblockType($valueType);
+            $normalized = $this->normalizeDocblockType($valueType, $declaringClass, $targetClass);
             if ($normalized === null || str_starts_with($normalized, '?')) {
                 return null;
             }
             return $normalized . '[]';
+        }
+        if ($type instanceof Self_) {
+            return $declaringClass !== null ? '\\' . $declaringClass->getName() : null;
+        }
+        if ($type instanceof Static_ || $type instanceof This) {
+            $resolved = $targetClass ?? $declaringClass;
+            return $resolved !== null ? '\\' . $resolved->getName() : null;
+        }
+        if ($type instanceof Parent_) {
+            $parent = $declaringClass?->getParentClass();
+            return $parent instanceof ReflectionClass ? '\\' . $parent->getName() : null;
+        }
+        if ($type instanceof Resource_) {
+            // resource 不是 PHP 保留字，同命名空间存在同名 userland 类时保留原样交由 getFullNamespace 解析。
+            $namespace = $declaringClass?->getNamespaceName() ?? '';
+            if ($namespace !== '' && class_exists($namespace . '\\resource')) {
+                return 'resource';
+            }
+            return null;
+        }
+        if ($type instanceof Callable_
+            || $type instanceof Intersection
+            || $type instanceof Never_
+            || $type instanceof Void_
+        ) {
+            return null;
+        }
+        if ($type instanceof PseudoType && ! $type instanceof OffsetAccess) {
+            $underlying = $type->underlyingType();
+            if ($underlying !== $type) {
+                return $this->normalizeDocblockType($underlying, $declaringClass, $targetClass);
+            }
+            return null;
         }
 
         $normalized = (string) $type;
