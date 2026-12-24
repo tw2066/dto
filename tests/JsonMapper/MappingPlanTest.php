@@ -8,9 +8,9 @@ use ArrayObject;
 use Hyperf\DTO\Annotation\ArrayType;
 use Hyperf\DTO\Annotation\JSONField;
 use Hyperf\DTO\Exception\DtoException;
+use Hyperf\DTO\Exception\MappingException;
 use Hyperf\DTO\JsonMapper;
 use Hyperf\DTO\Mapping\MappingContext;
-use JsonMapper_Exception;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 use stdClass;
@@ -47,7 +47,6 @@ class MappingPlanTest extends TestCase
         $this->assertSame(1, $mapper->buildCounts[PlanSetterDto::class]);
         $plan = $this->plans($mapper)[PlanSetterDto::class];
         $this->assertSame('userName', $plan['fields'][0]['primaryKey']);
-        $this->assertSame([], $this->legacyInspectedCache($mapper));
     }
 
     public function testPrimaryKeyWinsWhenNonPrimaryKeyAlsoPresent(): void
@@ -185,7 +184,7 @@ class MappingPlanTest extends TestCase
             $data['key_' . $i] = $i;
         }
 
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->expectExceptionMessage('maximum is 1024');
         $this->mapper()->simpleMap($data, new PlanProbeDto());
     }
@@ -197,7 +196,7 @@ class MappingPlanTest extends TestCase
         $context->totalKeys = MappingContext::MAX_TOTAL_KEYS - 1;
         $mapper->simpleMap(['name' => 'first'], new PlanProbeDto(), $context);
 
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->expectExceptionMessage('maximum is 65536');
         $mapper->simpleMap(['name' => 'second'], new PlanProbeDto(), $context);
     }
@@ -209,7 +208,7 @@ class MappingPlanTest extends TestCase
             $input = ['name' => 'node', 'child' => $input];
         }
 
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->expectExceptionMessage('nesting too deep');
         $this->mapper()->simpleMap($input, new PlanNestedDto());
     }
@@ -431,13 +430,6 @@ class MappingPlanTest extends TestCase
     private function plans(JsonMapper $mapper): array
     {
         $property = new ReflectionProperty(JsonMapper::class, 'mappingPlans');
-        $property->setAccessible(true);
-        return $property->getValue($mapper);
-    }
-
-    private function legacyInspectedCache(JsonMapper $mapper): array
-    {
-        $property = new ReflectionProperty(\JsonMapper::class, 'arInspectedClasses');
         $property->setAccessible(true);
         return $property->getValue($mapper);
     }

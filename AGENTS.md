@@ -49,7 +49,7 @@ CI（`.github/workflows/test.yml`）在 Hyperf 3.1 的 PHP 8.1/8.2/8.3/8.4 与 H
 
 ### 数据映射与 JsonMapper 字段计划
 
-`Mapper`（静态门面）→ `JsonMapper`（继承 `netresearch/jsonmapper`）。JsonMapper 首次遇到 DTO 类时，复用 `PropertyManager` 的属性/别名/嵌套类型元数据并结合 `inspectProperty` 构建类级映射计划。DTO 专用 `simpleMap()` 遍历 DTO 字段，只按唯一 primaryKey 直接读取、类型转换和写入，不复制整棵输入，也不做 snake/kebab/setter/大小写等动态回退；非主键直接忽略，不执行 unknown/missing/removeUndefined/postMapping 或日志逻辑。`MappingContext` 只在单次公开调用中保存键预算和深度，不能放进 worker 静态状态。
+`Mapper`（静态门面）→ `JsonMapper`（独立实现的 DTO 映射内核，失败抛 `Exception\MappingException`）。JsonMapper 首次遇到 DTO 类时，复用 `PropertyManager` 的属性/别名/嵌套类型元数据并结合 `inspectProperty` 构建类级映射计划。DTO 专用 `simpleMap()` 遍历 DTO 字段，只按唯一 primaryKey 直接读取、类型转换和写入，不复制整棵输入，也不做 snake/kebab/setter/大小写等动态回退；非主键直接忽略，不执行 unknown/missing/removeUndefined/postMapping 或日志逻辑。`MappingContext` 只在单次公开调用中保存键预算和深度，不能放进 worker 静态状态。
 
 `#[JSONField('user_name')]` 只提供外部别名与 PHP 属性的映射，不再依赖代理 setter。验证规则、跨字段引用和 `customKey` 使用与请求一致的外部 primaryKey，`DtoValidation` 直接验证原始输入，不再依赖 JsonMapper 或 canonical 数据。HTTP DTO 使用普通字段计划映射；RPC 输入统一走 Symfony denormalize；`ObjectNormalizerAspect` 拦截 Symfony 的 `denormalize` 用于响应序列化。非 DTO 参数保持原 Symfony denormalize 流程。`ArrayType` > phpdocumentor 解析 `@var`（用 ContextFactory 正确解析命名空间）> PHP 原生类型的优先级保留，docblock factory/context 按类复用。
 

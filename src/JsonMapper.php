@@ -10,13 +10,13 @@ use Error;
 use Hyperf\Di\ReflectionManager;
 use Hyperf\DTO\Annotation\ArrayType;
 use Hyperf\DTO\Exception\DtoException;
+use Hyperf\DTO\Exception\MappingException;
 use Hyperf\DTO\Mapping\MappingContext;
 use Hyperf\DTO\Scan\Property;
 use Hyperf\DTO\Scan\PropertyEnum;
 use Hyperf\DTO\Scan\PropertyManager;
 use Hyperf\DTO\Type\PhpType;
 use InvalidArgumentException;
-use JsonMapper_Exception;
 use phpDocumentor\Reflection\DocBlock\Tags\Param;
 use phpDocumentor\Reflection\DocBlock\Tags\Var_;
 use phpDocumentor\Reflection\DocBlockFactory;
@@ -30,8 +30,12 @@ use phpDocumentor\Reflection\Types\Null_;
 use phpDocumentor\Reflection\Types\Nullable;
 use ReflectionAttribute;
 use ReflectionClass;
+use ReflectionIntersectionType;
 use ReflectionMethod;
+use ReflectionNamedType;
 use ReflectionProperty;
+use ReflectionType;
+use ReflectionUnionType;
 use Throwable;
 use Traversable;
 use TypeError;
@@ -43,8 +47,29 @@ use ValueError;
  * 普通 map 按类级字段计划直接读取输入并完成类型转换，不复制整棵输入树。
  * 实例缓存只保存类元数据；请求级预算保存在 MappingContext 中，避免协程间串扰。
  */
-class JsonMapper extends \JsonMapper
+class JsonMapper
 {
+    /** 是否要求 simpleMap() 的首个输入必须为对象 */
+    public bool $bEnforceMapType = true;
+
+    /** 目标为类但输入为标量时是否拒绝隐式单参构造（BackedEnum 与 classFactories 除外） */
+    public bool $bStrictObjectTypeChecking = true;
+
+    /** 是否禁止将 null 写入非 nullable 属性 */
+    public bool $bStrictNullTypes = true;
+
+    /** 是否禁止数组元素中出现 null（元素类型非 nullable 时） */
+    public bool $bStrictNullTypesInArrays = true;
+
+    /** 是否允许直接写入 private/protected 属性或调用非 public setter */
+    public bool $bIgnoreVisibility = false;
+
+    /** @var array<string, callable|string> 接口/基类到具体类（或判别回调）的映射表 */
+    public array $classMap = [];
+
+    /** @var array<string, callable> 自定义实例化工厂表 */
+    public array $classFactories = [];
+
     /** @var array<string, array> 反射方法与属性（含父类 private 属性），供 inspectProperty 复用 */
     private array $classMetadata = [];
 
@@ -253,87 +278,234 @@ class JsonMapper extends \JsonMapper
     }
 
     /**
-     * 上游支持“类型带 \、注册键不带 \”，这里补齐反方向的直接 mapArray 查找。
+     * 按 classMap 解析覆盖类型；键同时兼容带或不带前导反斜杠。
      */
     protected function getMappedType(?string $type, mixed $jvalue = null): ?string
     {
-        if ($type !== null && $type !== '' && ! str_starts_with($type, '\\')
-            && ! isset($this->classMap[$type]) && isset($this->classMap['\\' . $type])
-        ) {
-            $type = '\\' . $type;
+        if ($type === null || $type === '') {
+            return $type;
         }
-        return parent::getMappedType($type, $jvalue);
-    }
-
-    protected function getClassFactory(string $class): ?callable
-    {
-        if ($class !== '' && ! str_starts_with($class, '\\')
-            && ! isset($this->classFactories[$class]) && isset($this->classFactories['\\' . $class])
-        ) {
-            $class = '\\' . $class;
+        $target = $this->classMap[$type] ?? null;
+        if ($target === null) {
+            $alternate = str_starts_with($type, '\\') ? substr($type, 1) : '\\' . $type;
+            $target = $this->classMap[$alternate] ?? null;
         }
-        return parent::getClassFactory($class);
+        if ($target === null || $target === '') {
+            return $type;
+        }
+        return is_callable($target) ? $target($type, $jvalue) : $target;
     }
 
     /**
-     * 内置类型及伪类型不属于当前命名空间，包括 callable[] 等数组形式。
+     * 按 classFactories 查找自定义工厂；键同时兼容带或不带前导反斜杠。
+     */
+    protected function getClassFactory(string $class): ?callable
+    {
+        if ($class === '') {
+            return null;
+        }
+        if (isset($this->classFactories[$class])) {
+            return $this->classFactories[$class];
+        }
+        $alternate = str_starts_with($class, '\\') ? substr($class, 1) : '\\' . $class;
+        return $this->classFactories[$alternate] ?? null;
+    }
+
+    /**
+     * 将短类名补全为当前命名空间下的完整类名；内置类型、伪类型及数组元素内置类型保持原样。
      */
     protected function getFullNamespace(?string $type, string $strNs): ?string
     {
+        if ($type === null || $type === '' || $type[0] === '\\' || $strNs === '') {
+            return $type;
+        }
         $baseType = $type;
-        while ($baseType !== null && $this->isArrayOfType($baseType)) {
+        while ($this->isArrayOfType($baseType)) {
             $baseType = substr($baseType, 0, -2);
         }
-        if ($baseType !== null && PropertyEnum::isBuiltinType($baseType)) {
+        if (PropertyEnum::isBuiltinType($baseType)) {
             // 仅这四个 phpdoc 别名可作为 userland 类短名；其他内置类型不触发自动加载。
-            $hasNamespacedClass = $strNs !== ''
-                && in_array(strtolower($baseType), ['resource', 'integer', 'boolean', 'double'], true)
+            $hasNamespacedClass = in_array(strtolower($baseType), ['resource', 'integer', 'boolean', 'double'], true)
                 && class_exists($strNs . '\\' . $baseType);
             if (! $hasNamespacedClass) {
                 return $type;
             }
         }
-        return parent::getFullNamespace($type, $strNs);
+        $prefix = explode('[', $type, 2)[0];
+        if ($this->isSimpleType($prefix)) {
+            return $type;
+        }
+        return '\\' . $strNs . '\\' . $type;
     }
 
     /**
-     * 属性写入边界统一保留 JsonMapper 异常族，避免联合类型和 variadic null 泄漏 TypeError。
+     * 属性写入边界统一抛出 MappingException，避免联合类型和 variadic null 泄漏 TypeError。
      */
     protected function setProperty(object $object, ReflectionMethod|ReflectionProperty $accessor, mixed $value): void
     {
         try {
-            parent::setProperty($object, $accessor, $value);
+            if ($accessor instanceof ReflectionProperty) {
+                $accessor->setValue($object, $value);
+            } elseif (is_array($value) && $this->hasVariadicArrayType($accessor)) {
+                $accessor->invoke($object, ...$value);
+            } else {
+                $accessor->invoke($object, $value);
+            }
         } catch (TypeError $exception) {
-            throw new JsonMapper_Exception($exception->getMessage(), 0, $exception);
+            throw new MappingException($exception->getMessage(), 0, $exception);
         }
     }
 
     /**
-     * 内置类型不可实例化；非法 BackedEnum、接口和抽象类输入统一使用库异常。
+     * 内置类型不可实例化；非法 BackedEnum、接口和抽象类输入统一使用 MappingException。
      */
     protected function createInstance(string $class, bool $useParameter = false, mixed $jvalue = null): object
     {
         if (PropertyEnum::isBuiltinType($class)) {
-            throw new JsonMapper_Exception("Cannot instantiate PHP built-in type [{$class}]");
+            throw new MappingException("Cannot instantiate PHP built-in type [{$class}]");
         }
+        $factory = $this->getClassFactory($class);
         try {
-            return parent::createInstance($class, $useParameter, $jvalue);
+            if ($useParameter) {
+                if ($factory !== null) {
+                    return $factory($jvalue);
+                }
+                if (is_subclass_of($class, BackedEnum::class)) {
+                    return $class::from($jvalue);
+                }
+                return new $class($jvalue);
+            }
+            if ($factory !== null) {
+                return $factory();
+            }
+            $reflectClass = new ReflectionClass($class);
+            $constructor = $reflectClass->getConstructor();
+            if ($constructor === null || $constructor->getNumberOfRequiredParameters() > 0) {
+                return $reflectClass->newInstanceWithoutConstructor();
+            }
+            return $reflectClass->newInstance();
         } catch (TypeError|ValueError $exception) {
             if (! $useParameter || ! is_subclass_of($class, BackedEnum::class)) {
                 throw $exception;
             }
-            throw new JsonMapper_Exception($exception->getMessage(), 0, $exception);
+            throw new MappingException($exception->getMessage(), 0, $exception);
         } catch (Error $exception) {
             $isAbstract = class_exists($class) && (new ReflectionClass($class))->isAbstract();
             if (! interface_exists($class) && ! $isAbstract) {
                 throw $exception;
             }
-            throw new JsonMapper_Exception(
+            throw new MappingException(
                 "Cannot instantiate [{$class}] without a concrete class; configure classMap or classFactories",
                 0,
                 $exception
             );
         }
+    }
+
+    protected function getCamelCaseName(string $name): string
+    {
+        return str_replace(' ', '', ucwords(str_replace(['_', '-'], ' ', $name)));
+    }
+
+    protected function getSafeName(string $name): string
+    {
+        return str_contains($name, '-') ? $this->getCamelCaseName($name) : $name;
+    }
+
+    protected function isSimpleType(string $type): bool
+    {
+        return in_array(
+            $type,
+            ['string', 'bool', 'boolean', 'int', 'integer', 'float', 'double', 'array', 'object', 'mixed'],
+            true
+        );
+    }
+
+    protected function isFlatType(string $type): bool
+    {
+        return in_array(
+            $type,
+            ['NULL', 'string', 'bool', 'boolean', 'int', 'integer', 'float', 'double'],
+            true
+        );
+    }
+
+    protected function isObjectOfSameType(string $type, mixed $value): bool
+    {
+        return is_object($value) && is_a($value, $type);
+    }
+
+    protected function isArrayOfType(string $strType): bool
+    {
+        return str_ends_with($strType, '[]');
+    }
+
+    protected function hasVariadicArrayType(ReflectionMethod|ReflectionProperty|null $accessor): bool
+    {
+        if (! $accessor instanceof ReflectionMethod) {
+            return false;
+        }
+        $parameters = $accessor->getParameters();
+        return count($parameters) === 1 && $parameters[0]->isVariadic();
+    }
+
+    protected function isNullable(?string $type): bool
+    {
+        if ($type === null || $type === '') {
+            return false;
+        }
+        return stripos('|' . $type . '|', '|null|') !== false
+            || str_contains('|' . $type, '|?');
+    }
+
+    protected function removeNullable(?string $type): ?string
+    {
+        if ($type === null) {
+            return null;
+        }
+        $parts = [];
+        foreach (explode('|', $type) as $part) {
+            $cleaned = ltrim($part, '?');
+            if (strcasecmp($cleaned, 'null') === 0) {
+                continue;
+            }
+            $parts[] = $cleaned;
+        }
+        return implode('|', $parts);
+    }
+
+    protected function stringifyReflectionType(ReflectionType $type): string
+    {
+        if ($type instanceof ReflectionNamedType) {
+            return ($type->isBuiltin() ? '' : '\\') . $type->getName();
+        }
+        if ($type instanceof ReflectionUnionType || $type instanceof ReflectionIntersectionType) {
+            return implode('|', array_map(
+                fn (ReflectionType $member): string => $this->stringifyReflectionType($member),
+                $type->getTypes()
+            ));
+        }
+        return '';
+    }
+
+    /**
+     * 解析 docblock 中的单行 @tag 注解，按标签名分组返回原始值列表。
+     *
+     * @return array<string, string[]>
+     */
+    protected static function parseAnnotations(string $docblock): array
+    {
+        if (strlen($docblock) < 5) {
+            return [];
+        }
+        $body = substr($docblock, 3, -2);
+        $annotations = [];
+        if (preg_match_all('/@(?P<name>[A-Za-z_-]+)(?:[ \t]+(?P<value>[^\r\n]*?))?[ \t]*\r?$/m', $body, $matches)) {
+            foreach ($matches['name'] as $index => $name) {
+                $annotations[$name][] = $matches['value'][$index];
+            }
+        }
+        return $annotations;
     }
 
     /**
@@ -684,7 +856,7 @@ class JsonMapper extends \JsonMapper
                 return;
             }
         } elseif ($jvalue === null) {
-            throw new JsonMapper_Exception(
+            throw new MappingException(
                 $this->describeField($className, $propertyName, $key) . ' must not be NULL'
             );
         }
@@ -706,19 +878,19 @@ class JsonMapper extends \JsonMapper
         if ($isSimple && ! (is_array($jvalue) && $field['variadic'])) {
             // 数组不能隐式转成标量（避免 'Array' 字符串），数组类型也不接受标量输入。
             if (is_array($jvalue) && $type !== 'array') {
-                throw new JsonMapper_Exception(
+                throw new MappingException(
                     $this->describeField($className, $propertyName, $key)
                     . ' is of type array and cannot be converted to ' . $type
                 );
             }
             if ($type === 'array' && ! is_array($jvalue) && ! is_object($jvalue)) {
-                throw new JsonMapper_Exception(
+                throw new MappingException(
                     $this->describeField($className, $propertyName, $key)
                     . ' must be an array, ' . gettype($jvalue) . ' given'
                 );
             }
             if ($isFlat && ! $this->isFlatType(gettype($jvalue))) {
-                throw new JsonMapper_Exception(
+                throw new MappingException(
                     $this->describeField($className, $propertyName, $key)
                     . ' is of type ' . gettype($jvalue) . ' and cannot be converted to ' . $type
                 );
@@ -728,10 +900,10 @@ class JsonMapper extends \JsonMapper
             return;
         }
         if ($type === '') {
-            throw new JsonMapper_Exception('Empty type at property "' . $className . '::$' . $propertyName . '"');
+            throw new MappingException('Empty type at property "' . $className . '::$' . $propertyName . '"');
         }
         if (strpos(str_replace('|null', '', $type), '|')) {
-            throw new JsonMapper_Exception('Cannot decide which of the union types shall be used: ' . $type);
+            throw new MappingException('Cannot decide which of the union types shall be used: ' . $type);
         }
 
         if ($field['variadic'] && ! is_array($jvalue) && $this->isFlatType(gettype($jvalue))) {
@@ -757,7 +929,7 @@ class JsonMapper extends \JsonMapper
         if ($array !== null) {
             if (! is_array($jvalue) && $this->isFlatType(gettype($jvalue))) {
                 $elementType = $subtype === null || $subtype === '' ? '' : ' of ' . ltrim($subtype, '\\');
-                throw new JsonMapper_Exception(
+                throw new MappingException(
                     $this->describeField($className, $propertyName, $key) . ' must be an array' . $elementType
                     . ', ' . gettype($jvalue) . ' given'
                 );
@@ -780,7 +952,7 @@ class JsonMapper extends \JsonMapper
                 && ! is_subclass_of($type, BackedEnum::class)
                 && ! $this->getClassFactory($type)
             ) {
-                throw new JsonMapper_Exception(
+                throw new MappingException(
                     $this->describeField($className, $propertyName, $key) . ' must be an object of type ' . ltrim($type, '\\')
                     . ', ' . gettype($jvalue) . ' given'
                 );
@@ -814,7 +986,7 @@ class JsonMapper extends \JsonMapper
         if (is_array($jvalue) || is_object($jvalue)) {
             return;
         }
-        throw new JsonMapper_Exception(
+        throw new MappingException(
             'JSON property "' . ($parentKey !== '' ? $parentKey : '?') . '[' . $key . ']"'
             . ' is an array of type "' . $class . '" but contained a value of type "'
             . gettype($jvalue) . '"'
@@ -822,7 +994,7 @@ class JsonMapper extends \JsonMapper
     }
 
     /**
-     * 保留上游 JsonMapper 的数组转换、null、class factory 和 ArrayObject 行为。
+     * 处理数组元素的类型转换、null、class factory 和 ArrayObject 行为。
      * 与公共 map 分离是为了透传请求预算，避免嵌套数组重置上下文。
      */
     private function mapArrayInternal(
@@ -838,7 +1010,7 @@ class JsonMapper extends \JsonMapper
         $originalClass = $class;
         foreach ($data as $key => $jvalue) {
             if ($jvalue === null && ! $isNullable && $this->bStrictNullTypesInArrays) {
-                throw new JsonMapper_Exception(
+                throw new MappingException(
                     'JSON property "' . ($parentKey !== '' ? $parentKey : '?') . '[' . $key . ']" must not be NULL'
                 );
             }
@@ -866,7 +1038,7 @@ class JsonMapper extends \JsonMapper
                     && ! is_subclass_of($class, BackedEnum::class)
                     && ! $this->getClassFactory($class)
                 ) {
-                    throw new JsonMapper_Exception(
+                    throw new MappingException(
                         'JSON property "' . ($parentKey !== '' ? $parentKey : '?') . '[' . $key . ']"'
                         . ' must be an object, ' . gettype($jvalue) . ' given'
                     );
@@ -874,7 +1046,7 @@ class JsonMapper extends \JsonMapper
                     $array[$key] = $this->createInstance($class, true, $jvalue);
                 }
             } elseif ($this->isFlatType($class)) {
-                throw new JsonMapper_Exception(
+                throw new MappingException(
                     'JSON property "' . ($parentKey !== '' ? $parentKey : '?') . '" is an array of type "'
                     . $class . '" but contained a value of type "' . gettype($jvalue) . '"'
                 );

@@ -589,9 +589,9 @@ $response = Mapper::copyProperties($model, new UserResponse());
 
 - `Mapper::map()` internally calls `JsonMapper::simpleMap()`; `JsonMapper::map()` is disabled and throws `BadMethodCallException` when called, so use the `Mapper` facade or `simpleMap()`
 - The second parameter is typed `object`, so it must be an instantiated object; class name strings are not accepted
-- Scalar input throws `Hyperf\DTO\Exception\DtoException`; failed field writes (for example `null` assigned to a non-nullable property) throw `JsonMapper_Exception`
+- Scalar input throws `Hyperf\DTO\Exception\DtoException`; failed field writes (for example `null` assigned to a non-nullable property) throw `Hyperf\DTO\Exception\MappingException` (a subclass of `DtoException`)
 - The shared instance used by `Mapper` has strict modes disabled by default (`bEnforceMapType`, `bStrictNullTypes` and `bStrictNullTypesInArrays` are all `false`), so array input is allowed and `null` handling is lenient. To configure `classMap` / `classFactories`, obtain the shared instance via `Mapper::getJsonMapper()`; it is shared with HTTP/RPC mapping, so the configuration applies to all mappings that go through `Mapper`
-- A single node may contain at most 1024 keys, the whole tree at most 65536 keys, and nesting is limited to 100 levels; exceeding these limits throws `JsonMapper_Exception`
+- A single node may contain at most 1024 keys, the whole tree at most 65536 keys, and nesting is limited to 100 levels; exceeding these limits throws `Hyperf\DTO\Exception\MappingException`
 
 ### Response Field Name Conversion
 
@@ -730,7 +730,7 @@ class ValidationExceptionHandler extends ExceptionHandler
 Union-typed DTO properties (for example `FooA|FooB` or `DateTime|string`) are uniformly handled as the **single first union member**: documentation, validation, and mapping use the same type.
 
 - `FooA|FooB` becomes `FooA`, regardless of whether it uses a wide/untyped setter, no setter, or a union-typed setter; `FooB` fields are not preserved.
-- `DateTime|string` becomes `DateTime`; a string input is handled as `DateTime` and may throw `JsonMapper_Exception`.
+- `DateTime|string` becomes `DateTime`; a string input is handled as `DateTime` and may throw `Hyperf\DTO\Exception\MappingException`.
 - The first reflection member of `int|string` is `string`, so `5` is converted to `'5'`.
 - "First member" follows PHP `ReflectionUnionType::getTypes()`: class members come before built-in types, and class-to-class order follows the declaration.
 - For native union types, documentation/validation and mapping are aligned; `classMap` callables/scalar targets and interface properties without `classMap` remain known differences.

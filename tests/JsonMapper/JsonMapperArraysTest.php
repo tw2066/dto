@@ -8,9 +8,9 @@ use ArrayAccess;
 use ArrayIterator;
 use ArrayObject;
 use DateTime;
+use Hyperf\DTO\Exception\MappingException;
 use Hyperf\DTO\JsonMapper;
 use IteratorAggregate;
-use JsonMapper_Exception;
 use PHPUnit\Framework\TestCase;
 use ReturnTypeWillChange;
 use stdClass;
@@ -83,12 +83,12 @@ class JsonMapperArraysTest extends TestCase
     }
 
     /**
-     * 嵌套数组出现标量元素时必须转成 JsonMapper_Exception，
+     * 嵌套数组出现标量元素时必须转成 MappingException，
      * 不能把标量喂给带 array|object 类型声明的递归形参而泄漏 PHP TypeError。
      */
-    public function testScalarElementInNestedArrayThrowsJsonMapperException(): void
+    public function testScalarElementInNestedArrayThrowsMappingException(): void
     {
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->expectExceptionMessage(
             'JSON property "nMatrix[1]" is an array of type "int[]" but contained a value of type "integer"'
         );
@@ -115,7 +115,7 @@ class JsonMapperArraysTest extends TestCase
         $mapper = new JsonMapper();
         $mapper->bEnforceMapType = false;
 
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->expectExceptionMessage('JSON property "strArray[1]" must not be NULL');
 
         $mapper->simpleMap(['strArray' => ['a', null, 'c']], new UpstreamArrayScalarsDto());
@@ -169,7 +169,7 @@ class JsonMapperArraysTest extends TestCase
         $mapper = new JsonMapper();
         $mapper->bEnforceMapType = false;
 
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->expectExceptionMessage(
             'JSON property "pArrayObject" in class "' . UpstreamArrayObjectDto::class . '" must not be NULL'
         );
@@ -242,7 +242,7 @@ class JsonMapperArraysTest extends TestCase
 
     public function testInvalidScalarForArrayPropertyThrows(): void
     {
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->expectExceptionMessage(
             'JSON property "flArray" in class "' . UpstreamArrayScalarsDto::class
             . '" must be an array of float, integer given'
@@ -257,7 +257,7 @@ class JsonMapperArraysTest extends TestCase
      */
     public function testPlainArrayPropertyRejectsScalarInput(): void
     {
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->expectExceptionMessage(
             'JSON property "items" in class "' . UpstreamPlainArrayDto::class
             . '" must be an array, integer given'
@@ -268,7 +268,7 @@ class JsonMapperArraysTest extends TestCase
 
     public function testObjectElementInScalarArrayThrows(): void
     {
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->expectExceptionMessage(
             'JSON property "strArray" is an array of type "string" but contained a value of type "object"'
         );
@@ -278,7 +278,7 @@ class JsonMapperArraysTest extends TestCase
 
     public function testStrictObjectTypeCheckingAppliesToArrayElements(): void
     {
-        $this->expectException(JsonMapper_Exception::class);
+        $this->expectException(MappingException::class);
         $this->expectExceptionMessage('JSON property "typedArray[0]" must be an object, string given');
 
         $this->mapper()->simpleMap(['typedArray' => ['abc']], new UpstreamArrayTypedDto());
