@@ -178,6 +178,80 @@ class JsonMapperInspectPropertyTest extends AbstractTestCase
         $this->assertSame('\HyperfTest\DTO\Request\Address[]', $annotations['var'][0]);
     }
 
+    public function testNonSetterMethodsAreNotInvokedAsInputFields(): void
+    {
+        InspectInvalidSettersDto::$staticCalled = false;
+        $dto = new InspectInvalidSettersDto();
+
+        $this->makeMapper()->simpleMap([
+            'zeroArg' => 'anything',
+            'staticSetter' => 'anything',
+            'twoRequired' => 'anything',
+            'optionalArg' => 'ok',
+            'value' => 'prop-value',
+        ], $dto);
+
+        $this->assertFalse($dto->zeroArgCalled);
+        $this->assertFalse(InspectInvalidSettersDto::$staticCalled);
+        $this->assertFalse($dto->twoRequiredCalled);
+        $this->assertSame('ok', $dto->optionalValue);
+        $this->assertSame('prop-value', $dto->value);
+    }
+
+    public function testStandaloneTrueFalseNullTypesFallBackToRawAssignment(): void
+    {
+        if (PHP_VERSION_ID < 80200) {
+            // PHP 8.1 不支持独立的 true/false/null 原生属性类型，验证核心分支行为
+            $mapper = new class() extends JsonMapper {
+                protected function stringifyReflectionType(\ReflectionType $type, ?ReflectionClass $declaringClass = null): string
+                {
+                    return 'true';
+                }
+            };
+            $method = new ReflectionMethod(JsonMapper::class, 'inspectProperty');
+            [, , $type] = $method->invoke($mapper, new ReflectionClass(InspectNativeTypeDto::class), 'age');
+            $this->assertNull($type);
+            return;
+        }
+
+        $dto = eval('return new class { public true $flag; public false $off; public null $empty; public function setFlag(true $v): void { $this->flag = $v; } };');
+        $mapper = $this->makeMapper();
+        $mapper->simpleMap(['flag' => true, 'off' => false, 'empty' => null], $dto);
+
+        $this->assertTrue($dto->flag);
+        $this->assertFalse($dto->off);
+        $this->assertNull($dto->empty);
+    }
+
+    public function testSetterOnlyAcronymFieldNamesFollowJavaBeansDecapitalize(): void
+    {
+        $mapper = $this->makeMapper();
+        $dto = $mapper->simpleMap([
+            'URL' => 'https://example.com',
+            'ID' => 42,
+            'URLPath' => '/api/v1',
+            'userName' => 'alice',
+            'a' => 'single',
+            'URLConfig' => ['parentName' => 'nested'],
+        ], new InspectSetterOnlyAcronymDto());
+
+        $this->assertSame('https://example.com', $dto->bag['URL']);
+        $this->assertSame(42, $dto->bag['ID']);
+        $this->assertSame('/api/v1', $dto->bag['URLPath']);
+        $this->assertSame('alice', $dto->bag['userName']);
+        $this->assertSame('single', $dto->bag['a']);
+        $this->assertInstanceOf(InspectParentDto::class, $dto->bag['URLConfig']);
+        $this->assertSame('nested', $dto->bag['URLConfig']->parentName);
+
+        // 旧畸形键 uRL 不再命中 setURL
+        $dtoOldKey = $mapper->simpleMap(['uRL' => 'https://ignored.test'], new InspectSetterOnlyAcronymDto());
+        $this->assertArrayNotHasKey('URL', $dtoOldKey->bag);
+
+        $nested = $mapper->getSetterOnlyNestedProperties(InspectSetterOnlyAcronymDto::class);
+        $this->assertArrayHasKey('URLConfig', $nested);
+        $this->assertArrayNotHasKey('uRLConfig', $nested);
+    }
+
     private function makeMapper(): JsonMapper
     {
         $mapper = new JsonMapper();
@@ -340,4 +414,77 @@ class InspectArrayTypeClassDto
      */
     #[ArrayType(Address::class)]
     public array $list = [];
+}
+
+class InspectInvalidSettersDto
+{
+    public static bool $staticCalled = false;
+
+    public bool $zeroArgCalled = false;
+
+    public bool $twoRequiredCalled = false;
+
+    public ?string $optionalValue = null;
+
+    public string $value = '';
+
+    public function setZeroArg(): void
+    {
+        $this->zeroArgCalled = true;
+    }
+
+    public static function setStaticSetter(string $val): void
+    {
+        self::$staticCalled = true;
+    }
+
+    public function setTwoRequired(int $a, int $b): void
+    {
+        $this->twoRequiredCalled = true;
+    }
+
+    public function setOptionalArg(?string $val = null): void
+    {
+        $this->optionalValue = $val;
+    }
+
+    public function setValue(): void
+    {
+        $this->zeroArgCalled = true;
+    }
+}
+
+class InspectSetterOnlyAcronymDto
+{
+    public array $bag = [];
+
+    public function setURL(string $url): void
+    {
+        $this->bag['URL'] = $url;
+    }
+
+    public function setID(int $id): void
+    {
+        $this->bag['ID'] = $id;
+    }
+
+    public function setURLPath(string $path): void
+    {
+        $this->bag['URLPath'] = $path;
+    }
+
+    public function setUserName(string $name): void
+    {
+        $this->bag['userName'] = $name;
+    }
+
+    public function setA(string $a): void
+    {
+        $this->bag['a'] = $a;
+    }
+
+    public function setURLConfig(InspectParentDto $config): void
+    {
+        $this->bag['URLConfig'] = $config;
+    }
 }

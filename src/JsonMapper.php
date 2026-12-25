@@ -21,9 +21,14 @@ use phpDocumentor\Reflection\DocBlock\Tags\Param;
 use phpDocumentor\Reflection\DocBlock\Tags\Var_;
 use phpDocumentor\Reflection\DocBlockFactory;
 use phpDocumentor\Reflection\PseudoType;
+use phpDocumentor\Reflection\PseudoTypes\ConstExpression;
+use phpDocumentor\Reflection\PseudoTypes\FloatValue;
+use phpDocumentor\Reflection\PseudoTypes\IntegerValue;
 use phpDocumentor\Reflection\PseudoTypes\OffsetAccess;
+use phpDocumentor\Reflection\PseudoTypes\StringValue;
 use phpDocumentor\Reflection\Type;
 use phpDocumentor\Reflection\Types\AbstractList;
+use phpDocumentor\Reflection\Types\Array_;
 use phpDocumentor\Reflection\Types\Callable_;
 use phpDocumentor\Reflection\Types\Compound;
 use phpDocumentor\Reflection\Types\Context;
@@ -33,6 +38,7 @@ use phpDocumentor\Reflection\Types\Mixed_;
 use phpDocumentor\Reflection\Types\Never_;
 use phpDocumentor\Reflection\Types\Null_;
 use phpDocumentor\Reflection\Types\Nullable;
+use phpDocumentor\Reflection\Types\Object_;
 use phpDocumentor\Reflection\Types\Parent_;
 use phpDocumentor\Reflection\Types\Resource_;
 use phpDocumentor\Reflection\Types\Self_;
@@ -358,7 +364,7 @@ class JsonMapper
             if ($accessor instanceof ReflectionProperty) {
                 $accessor->setValue($object, $value);
             } elseif (is_array($value) && $this->hasVariadicArrayType($accessor)) {
-                $accessor->invoke($object, ...$value);
+                $accessor->invoke($object, ...array_values($value));
             } else {
                 $accessor->invoke($object, $value);
             }
@@ -567,6 +573,7 @@ class JsonMapper
             $methodName = $method->getName();
             if (! str_starts_with($methodName, 'set') || strlen($methodName) === 3
                 || (! $method->isPublic() && ! $this->bIgnoreVisibility)
+                || ! $this->isValidSetter($method)
             ) {
                 continue;
             }
@@ -588,7 +595,7 @@ class JsonMapper
         foreach ($methodsBySuffix as $methodsForField) {
             // 声明属性不重复登记；父类 private 的可写继承 setter 需要补充验证元数据。
             foreach ($methodsForField as $method) {
-                $fieldName = lcfirst(substr($method->getName(), 3));
+                $fieldName = $this->decapitalizeSetterSuffix(substr($method->getName(), 3));
                 $hasDeclaredProperty = isset($declaredFields[strtolower($fieldName)])
                     || isset($normalizedDeclaredFields[strtolower(str_replace('_', '', $fieldName))]);
                 if ($hasDeclaredProperty) {
@@ -702,6 +709,7 @@ class JsonMapper
             $isDeclaredPropertySetter = $rprop !== null && strcasecmp($rmeth->getName(), $setter) === 0;
             if (($rmeth->getName() === $setter || $isDeclaredPropertySetter)
                 && ($rmeth->isPublic() || $this->bIgnoreVisibility)
+                && $this->isValidSetter($rmeth)
             ) {
                 $isNullable = false;
                 $hasExplicitNullableType = false;
@@ -714,6 +722,9 @@ class JsonMapper
                         $typeName = $this->stringifyReflectionType($ptype, $rmeth->getDeclaringClass());
                         if ($typeName === 'iterable') {
                             $typeName = 'array';
+                        }
+                        if ($typeName === 'true' || $typeName === 'false' || $typeName === 'null') {
+                            return [true, $rmeth, null, $isNullable];
                         }
                         // allow overriding an "array" type hint
                         // with a more specific class in the docblock
@@ -782,8 +793,12 @@ class JsonMapper
                                 $rPropType->allowsNull(),
                             ];
                         }
-                        if (str_contains($propTypeName, '|')) {
-                            // 联合类型无法确定映射目标，按原值写入。
+                        if ($propTypeName === 'true'
+                            || $propTypeName === 'false'
+                            || $propTypeName === 'null'
+                            || str_contains($propTypeName, '|')
+                        ) {
+                            // 独立字面量/null 类型与联合类型按原值写入，交由 PHP 原生类型检查。
                             return [true, $rprop, null, $rPropType->allowsNull()];
                         }
 
@@ -1032,7 +1047,7 @@ class JsonMapper
             return $this->mapUntypedArrayElements($data, $array, $originalClass, $parentKey, $isNullable);
         }
         foreach ($data as $key => $jvalue) {
-            if ($jvalue === null && ! $isNullable && $this->bStrictNullTypesInArrays) {
+            if ($jvalue === null && $originalClass !== null && ! $isNullable && $this->bStrictNullTypesInArrays) {
                 throw new MappingException(
                     'JSON property "' . ($parentKey !== '' ? $parentKey : '?') . '[' . $key . ']" must not be NULL'
                 );
@@ -1043,11 +1058,12 @@ class JsonMapper
                 $array[$key] = $jvalue;
             } elseif ($this->isArrayOfType($class)) {
                 $this->assertArrayElement($jvalue, $class, $parentKey, $key);
+                $childParentKey = ($parentKey !== '' ? $parentKey : '?') . '[' . $key . ']';
                 $array[$key] = $this->mapArrayInternal(
                     $jvalue,
                     [],
                     substr($class, 0, -2),
-                    $parentKey,
+                    $childParentKey,
                     $context,
                     $depth
                 );
@@ -1087,11 +1103,12 @@ class JsonMapper
                 }
             } elseif (is_a($class, 'ArrayObject', true)) {
                 $this->assertArrayElement($jvalue, $class, $parentKey, $key);
+                $childParentKey = ($parentKey !== '' ? $parentKey : '?') . '[' . $key . ']';
                 $array[$key] = $this->mapArrayInternal(
                     $jvalue,
                     $this->createInstance($class),
                     null,
-                    $parentKey,
+                    $childParentKey,
                     $context,
                     $depth
                 );
@@ -1120,7 +1137,7 @@ class JsonMapper
     ): mixed {
         foreach ($data as $key => $jvalue) {
             if ($jvalue === null) {
-                if (! $isNullable && $this->bStrictNullTypesInArrays) {
+                if ($elementType !== 'mixed' && ! $isNullable && $this->bStrictNullTypesInArrays) {
                     throw new MappingException(
                         'JSON property "' . ($parentKey !== '' ? $parentKey : '?') . '[' . $key . ']" must not be NULL'
                     );
@@ -1190,6 +1207,52 @@ class JsonMapper
     private function getPropertyManager(): PropertyManager
     {
         return $this->propertyManager ??= new PropertyManager(new DtoCommon(), new PropertyEnum());
+    }
+
+    /**
+     * 遵循 JavaBeans Introspector.decapitalize 规则推导 setter-only 字段名：
+     * 前两个字符均为大写时保留原样（setURL → URL、setURLPath → URLPath），
+     * 否则仅将首字母小写（setUserName → userName、setA → a）。
+     */
+    private function decapitalizeSetterSuffix(string $suffix): string
+    {
+        if (strlen($suffix) >= 2 && ctype_upper($suffix[0]) && ctype_upper($suffix[1])) {
+            return $suffix;
+        }
+        return lcfirst($suffix);
+    }
+
+    /**
+     * 只有非静态、且能接收 1 个实参的方法才可视为 DTO setter（允许可选参数、variadic 参数及带默认值的附加参数）。
+     */
+    private function isValidSetter(ReflectionMethod $method): bool
+    {
+        return ! $method->isStatic()
+            && $method->getNumberOfParameters() >= 1
+            && $method->getNumberOfRequiredParameters() <= 1;
+    }
+
+    /**
+     * 区分上游容器语法（array[T]、\ArrayObject[T]）与 PHPStan 键访问语法（Child['id']、Foo[0]）。
+     */
+    private function isContainerOffsetAccess(OffsetAccess $type): bool
+    {
+        $offset = $type->getOffset();
+        if ($offset instanceof StringValue
+            || $offset instanceof IntegerValue
+            || $offset instanceof FloatValue
+            || $offset instanceof ConstExpression
+        ) {
+            return false;
+        }
+        $outer = $type->getType();
+        if ($outer instanceof Array_) {
+            return true;
+        }
+        if ($outer instanceof Object_ && $outer->getFqsen() !== null) {
+            return is_a((string) $outer->getFqsen(), 'ArrayAccess', true);
+        }
+        return false;
     }
 
     /**
@@ -1363,7 +1426,14 @@ class JsonMapper
         ) {
             return null;
         }
-        if ($type instanceof PseudoType && ! $type instanceof OffsetAccess) {
+        if ($type instanceof OffsetAccess) {
+            if (! $this->isContainerOffsetAccess($type)) {
+                return null;
+            }
+            $normalized = (string) $type;
+            return str_contains($normalized, '<') ? null : $normalized;
+        }
+        if ($type instanceof PseudoType) {
             $underlying = $type->underlyingType();
             if ($underlying !== $type) {
                 return $this->normalizeDocblockType($underlying, $declaringClass, $targetClass);

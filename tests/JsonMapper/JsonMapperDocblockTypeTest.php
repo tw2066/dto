@@ -459,6 +459,30 @@ class JsonMapperDocblockTypeTest extends TestCase
         $dtoParent = $mapper->simpleMap(['noParent' => 'raw-parent'], new DocblockNonMappableTypesDto());
         $this->assertSame('raw-parent', $dtoParent->noParent);
     }
+
+    public function testKeyLookupOffsetAccessFallsBackWhileContainerOffsetAccessStillWorks(): void
+    {
+        $mapper = new JsonMapper();
+        $mapper->bEnforceMapType = false;
+
+        $dto = $mapper->simpleMap([
+            'keyLookup' => 'city-name',
+            'indexLookup' => 123,
+            'arrayKeyLookup' => 'raw',
+            'nonContainerAccess' => 'raw-non-container',
+            'containerArray' => [1, 2],
+            'containerObject' => [['city' => 'Chengdu']],
+        ], new DocblockOffsetAccessDto());
+
+        $this->assertSame('city-name', $dto->keyLookup);
+        $this->assertSame(123, $dto->indexLookup);
+        $this->assertSame('raw', $dto->arrayKeyLookup);
+        $this->assertSame('raw-non-container', $dto->nonContainerAccess);
+        $this->assertSame(['1', '2'], $dto->containerArray);
+        $this->assertInstanceOf(ArrayObject::class, $dto->containerObject);
+        $this->assertInstanceOf(DocblockTypeItem::class, $dto->containerObject[0]);
+        $this->assertSame('Chengdu', $dto->containerObject[0]->city);
+    }
 }
 
 class DocblockMixedGenericArrayDto
@@ -765,4 +789,25 @@ class DocblockNonMappableTypesDto
 
     /** @var parent */
     public $noParent;
+}
+
+class DocblockOffsetAccessDto
+{
+    /** @var DocblockTypeItem['city'] */
+    public string $keyLookup = '';
+
+    /** @var DocblockTypeItem[0] */
+    public int $indexLookup = 0;
+
+    /** @var array['id'] */
+    public $arrayKeyLookup;
+
+    /** @var DocblockTypeItem[DocblockTypeItem] */
+    public $nonContainerAccess;
+
+    /** @var array[string] */
+    public array $containerArray = [];
+
+    /** @var \ArrayObject[DocblockTypeItem] */
+    public $containerObject;
 }

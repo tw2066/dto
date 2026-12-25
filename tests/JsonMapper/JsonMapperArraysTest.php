@@ -311,6 +311,63 @@ class JsonMapperArraysTest extends TestCase
         $this->assertSame([23], $dto->multipleParamsVal);
     }
 
+    public function testVariadicSetterUnpacksMixedAndStringKeyedArraysAsPositionalList(): void
+    {
+        $dto = $this->mapper()->simpleMap(
+            ['variadicInt' => ['x' => 1, '0' => 2]],
+            new UpstreamVariadicDto()
+        );
+
+        $this->assertSame([1, 2], $dto->getVariadicInt());
+
+        $dtoStringKey = $this->mapper()->simpleMap(
+            ['variadicInt' => ['only_str' => 9]],
+            new UpstreamVariadicDto()
+        );
+
+        $this->assertSame([9], $dtoStringKey->getVariadicInt());
+    }
+
+    public function testUntypedArrayObjectAndMapArrayAllowNullInStrictMode(): void
+    {
+        $mapper = new JsonMapper();
+        $mapper->bEnforceMapType = false;
+
+        $dto = $mapper->simpleMap(
+            ['pArrayObject' => ['a', null, 'b']],
+            new UpstreamArrayObjectDto()
+        );
+
+        $this->assertSame(['a', null, 'b'], $dto->pArrayObject->getArrayCopy());
+        $this->assertSame([1, null, 2], $mapper->mapArray([1, null, 2], []));
+    }
+
+    public function testNestedArrayErrorPathPreservesAllDimensionIndices(): void
+    {
+        $mapper = new JsonMapper();
+        $mapper->bEnforceMapType = false;
+
+        try {
+            $mapper->simpleMap(['nMatrix' => [[1, 2], [3, null]]], new UpstreamArrayTypedDto());
+            $this->fail('Expected MappingException for nested null element');
+        } catch (MappingException $exception) {
+            $this->assertStringContainsString('JSON property "nMatrix[1][1]" must not be NULL', $exception->getMessage());
+        }
+
+        try {
+            $mapper->simpleMap(
+                ['pMultiverse' => [[[['pStr' => 'ok']], [3]]]],
+                new UpstreamArrayTypedDto()
+            );
+            $this->fail('Expected MappingException for nested scalar element');
+        } catch (MappingException $exception) {
+            $this->assertStringContainsString(
+                'JSON property "pMultiverse[0][1][0]" must be an object, integer given',
+                $exception->getMessage()
+            );
+        }
+    }
+
     /**
      * classMap 把 variadic setter 的数组计划类型收窄为元素类型后，
      * 仍由 variadic 分支按元素逐个映射，而不是整体转换。
