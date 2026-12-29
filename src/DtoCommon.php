@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hyperf\DTO;
 
+use Error;
 use ReflectionClass;
 use ReflectionMethod;
 use ReflectionParameter;
@@ -64,6 +65,22 @@ class DtoCommon extends JsonMapper
             return false;
         }
         return $property->isPrivateSet() || $property->isProtectedSet();
+    }
+
+    /**
+     * 安全读取无默认值的 PHP 8.4 backed get-hook 属性：
+     * 完整保留用户 get hook 自身的计算/控制流返回值，仅在抛出当前属性的未初始化 Error 时回退默认值。
+     */
+    public static function readHookedProperty(callable $reader, string $propertyName, mixed $default): mixed
+    {
+        try {
+            return $reader() ?? $default;
+        } catch (Error $exception) {
+            if (str_contains($exception->getMessage(), '::$' . $propertyName . ' must not be accessed before initialization')) {
+                return $default;
+            }
+            throw $exception;
+        }
     }
     /**
      * 获取PHP类型

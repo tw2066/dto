@@ -27,6 +27,8 @@
 - （可选）hyperf/validation — 数据验证
 - （可选）symfony/serializer + symfony/property-access — RPC 对象序列化
 
+> **PHP 8.4 Property Hooks 说明**：在 DTO 中使用 PHP 8.4 Property Hooks（属性钩子）与非对称可见性语法（含 `#[Dto]` / `#[JSONField]` 代理类生成与 Hyperf 注解扫描）依赖 `nikic/php-parser ^5.6`，**仅支持在 Hyperf 3.2+ 环境中使用**（Hyperf 3.1 默认使用 `nikic/php-parser 4.x`，无法解析 Property Hooks 语法）。
+
 ## 📦 安装
 
 ```bash

@@ -28,6 +28,9 @@ class DtoVisitor extends NodeVisitorAbstract
     /** @var Node\Stmt\Class_[] */
     private array $classStack = [];
 
+    /** @var array<string, true> 最终无默认值且带 get hook 的 backed 属性（需安全读取兜底） */
+    private array $propertiesNeedingInitGuard = [];
+
     /**
      * @param PropertyInfo[] $propertyArr
      */
@@ -77,6 +80,9 @@ class DtoVisitor extends NodeVisitorAbstract
                 if ($this->dtoDefaultValueLevel > 0 && $canInjectDefault && $default !== null) {
                     $prop->default = $default;
                 }
+                if (empty($prop->default)) {
+                    $this->recordInitGuardIfNeeded($node, $propName);
+                }
             }
             return null;
         }
@@ -92,6 +98,9 @@ class DtoVisitor extends NodeVisitorAbstract
             $default = $this->createDefaultValue($node, $propName, $canRewriteToNullable);
             if ($this->dtoDefaultValueLevel > 0 && $canInjectDefault && $default !== null) {
                 $node->default = $default;
+            }
+            if (empty($node->default)) {
+                $this->recordInitGuardIfNeeded($node, $propName);
             }
         }
         return null;
@@ -207,27 +216,23 @@ class DtoVisitor extends NodeVisitorAbstract
                 $dataTypeKey = $this->jsonSerializeNotDefaultValue[$propertyName] ?? null;
                 $value = $this->dataTypeDefaultValue[$dataTypeKey] ?? null;
                 $default = $this->normalizeValue($value);
-                $propertyFetch = new Expr\BinaryOp\Coalesce(
-                    $propertyFetch,
-                    $default
-                );
-                // backed 且无默认值的 get hook 属性在未初始化时执行 ?? 会触发 get hook 抛 Error，
-                // 通过 ReflectionProperty::isInitialized() 先行守卫，普通属性零开销。
-                if ($property->hasGetHook && ! $property->isVirtual
-                    && array_key_exists($propertyName, $this->jsonSerializeNotDefaultValue)
-                ) {
-                    $isInitialized = new Expr\MethodCall(
-                        new Expr\New_(
-                            new Name\FullyQualified('ReflectionProperty'),
-                            [
-                                new Node\Arg(new Expr\Variable('this')),
-                                new Node\Arg(new Node\Scalar\String_($propertyName)),
-                            ]
-                        ),
-                        new Node\Identifier('isInitialized'),
-                        [new Node\Arg(new Expr\Variable('this'))]
+                // 无默认值的 backed get-hook 属性由运行时精准捕获当前属性未初始化 Error 并回退默认值，
+                // 完整保留条件式/控制流 get hook 的原生返回值；普通属性保持 ?? 零开销。
+                if (isset($this->propertiesNeedingInitGuard[$propertyName])) {
+                    $propertyFetch = new Expr\StaticCall(
+                        new Name\FullyQualified('Hyperf\DTO\DtoCommon'),
+                        new Node\Identifier('readHookedProperty'),
+                        [
+                            new Node\Arg(new Expr\ArrowFunction(['expr' => $propertyFetch])),
+                            new Node\Arg(new Node\Scalar\String_($propertyName)),
+                            new Node\Arg($default),
+                        ]
                     );
-                    $propertyFetch = new Expr\Ternary($isInitialized, $propertyFetch, $default);
+                } else {
+                    $propertyFetch = new Expr\BinaryOp\Coalesce(
+                        $propertyFetch,
+                        $default
+                    );
                 }
             }
             $key = new Node\Scalar\String_($keyName);
@@ -306,13 +311,49 @@ class DtoVisitor extends NodeVisitorAbstract
                 return false;
             }
         }
-        $hasBackingAccess = $finder->findFirst($hooks, static function (Node $inner) use ($propName): bool {
-            return $inner instanceof Expr\PropertyFetch
-                && $inner->var instanceof Expr\Variable
-                && $inner->var->name === 'this'
-                && $inner->name instanceof Node\Identifier
-                && $inner->name->toString() === $propName;
-        }) !== null;
+        $hasBackingAccess = $finder->findFirst($hooks, fn (Node $inner): bool => $this->isBackingPropertyFetch($inner, $propName)) !== null;
         return ! $hasBackingAccess;
+    }
+
+    /**
+     * 记录最终仍无默认值、且需要安全读取兜底的 backed get-hook 属性。
+     */
+    private function recordInitGuardIfNeeded(Node\Param|Node\Stmt\Property $node, string $propName): void
+    {
+        if ($this->hasPropertyHooks($node)) {
+            /** @var array $hooks */
+            $hooks = $node->hooks;
+            if (! $this->isVirtualPropertyNode($node, $propName) && $this->hasGetHookNode($hooks)) {
+                $this->propertiesNeedingInitGuard[$propName] = true;
+            }
+            return;
+        }
+        // 未携带 hooks AST（例如在 php-parser 4.x 下通过 PropertyInfo 直接构造 DtoVisitor）时回退反射元数据。
+        $info = $this->propertyArr[$propName] ?? null;
+        if ($info !== null && $info->hasGetHook && ! $info->isVirtual) {
+            $this->propertiesNeedingInitGuard[$propName] = true;
+        }
+    }
+
+    private function hasGetHookNode(array $hooks): bool
+    {
+        foreach ($hooks as $hook) {
+            if ($hook instanceof Node
+                && property_exists($hook, 'name') && $hook->name instanceof Node\Identifier
+                && $hook->name->toLowerString() === 'get'
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private function isBackingPropertyFetch(Node $node, string $propName): bool
+    {
+        return $node instanceof Expr\PropertyFetch
+            && $node->var instanceof Expr\Variable
+            && $node->var->name === 'this'
+            && $node->name instanceof Node\Identifier
+            && $node->name->toString() === $propName;
     }
 }

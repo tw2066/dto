@@ -22,6 +22,35 @@ class Php84ProxyHooksDto
         set => trim($value);
     }
 
+    public string|int $unionBacked {
+        get => $this->unionBacked;
+        set => $this->unionBacked = $value;
+    }
+
+    public string $constGet {
+        get => 'computed';
+        set {
+            $this->constGet = $value;
+        }
+    }
+
+    public string $coalesceGet {
+        get => $this->coalesceGet ?? 'inside-default';
+        set => trim($value);
+    }
+
+    public string $issetGuardGet {
+        get => isset($this->issetGuardGet) ? $this->issetGuardGet : 'from-isset';
+        set => $this->issetGuardGet = $value;
+    }
+
+    public bool $flag = false;
+
+    public string $condGet {
+        get => $this->flag ? $this->condGet : 'fallback';
+        set => $this->condGet = $value;
+    }
+
     public string $full {
         get => $this->first . '!';
     }

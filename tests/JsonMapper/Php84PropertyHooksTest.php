@@ -201,13 +201,39 @@ PHP;
         $ast = $traverser->traverse($ast);
         $output = (new Standard(['shortArraySyntax' => true]))->prettyPrintFile($ast);
 
-        // backed get-hook 无默认值属性生成 isInitialized 守卫，普通属性保持轻量 ?? 表达式
+        // backed get-hook 无默认值属性生成 readHookedProperty 安全读取，普通属性保持轻量 ?? 表达式
         $this->assertStringContainsString(
-            "(new \\ReflectionProperty(\$this, 'hooked'))->isInitialized(\$this) ? \$this->hooked ?? '' : ''",
+            "\\Hyperf\\DTO\\DtoCommon::readHookedProperty(fn() => \$this->hooked, 'hooked', '')",
             $output
         );
         $this->assertStringContainsString("'plain' => \$this->plain ?? ''", $output);
-        $this->assertStringNotContainsString("ReflectionProperty(\$this, 'plain')", $output);
+        $this->assertStringNotContainsString("readHookedProperty(fn() => \$this->plain", $output);
+    }
+
+    public function testReadHookedPropertyOnlyCatchesOwnUninitializedError(): void
+    {
+        $this->assertSame('ok', DtoCommon::readHookedProperty(static fn () => 'ok', 'x', 'fallback'));
+        $this->assertSame('fallback', DtoCommon::readHookedProperty(static fn () => null, 'x', 'fallback'));
+        $this->assertSame(
+            'fallback',
+            DtoCommon::readHookedProperty(
+                static fn () => throw new \Error('Typed property Demo::$x must not be accessed before initialization'),
+                'x',
+                'fallback'
+            )
+        );
+
+        // 其他属性的未初始化 Error 或其他业务 Error 不得被吞掉
+        try {
+            DtoCommon::readHookedProperty(
+                static fn () => throw new \Error('Typed property Demo::$other must not be accessed before initialization'),
+                'x',
+                'fallback'
+            );
+            $this->fail('Expected Error for unrelated property to be rethrown');
+        } catch (\Error $e) {
+            $this->assertStringContainsString('$other', $e->getMessage());
+        }
     }
 
     public function testDtoVisitorDistinguishesVirtualAndBackedHooksWithPhpParser5(): void
@@ -306,11 +332,13 @@ PHP;
         $this->assertFileExists($proxyFile);
         $proxyCode = (string) file_get_contents($proxyFile);
 
-        // 虚拟只写属性已排除出 jsonSerialize，backed get-hook 属性带 isInitialized 守卫
+        // 虚拟只写属性已排除出 jsonSerialize；无默认值的 backed get-hook 通过 readHookedProperty 安全读取。
         $this->assertStringNotContainsString("'write_only_input' =>", $proxyCode);
         $this->assertStringNotContainsString('$this->virtualWriteOnly', $proxyCode);
         $this->assertStringContainsString("'display_name' =>", $proxyCode);
-        $this->assertStringContainsString("ReflectionProperty(\$this, 'name'))->isInitialized(\$this)", $proxyCode);
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->name, 'name', '')", $proxyCode);
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->unionBacked, 'unionBacked', null)", $proxyCode);
+        $this->assertStringNotContainsString("readHookedProperty(fn() => \$this->first", $proxyCode);
 
         // 加载为独立类名实测 json_encode() 运行时行为
         $runtimeClass = 'Php84ProxyHooksRuntime_' . bin2hex(random_bytes(4));
@@ -319,22 +347,41 @@ PHP;
         eval($evalCode);
         $fqcn = 'HyperfTest\\DTO\\Ast\\Fixtures\\' . $runtimeClass;
 
-        // 1. 未初始化 backed get-hook 属性序列化不抛 Error，返回默认空串
+        // 1. 未初始化时：裸读型 backed get-hook（含联合类型）安全回退；
+        //    控制流保护型（constGet / coalesceGet / issetGuardGet / condGet）完整保留 PHP 原生返回值
         $uninit = new $fqcn();
         $decodedUninit = json_decode((string) json_encode($uninit, JSON_THROW_ON_ERROR), true);
         $this->assertSame([
             'first' => 'init',
             'display_name' => '',
             'shortSet' => '',
+            'unionBacked' => null,
+            'constGet' => 'computed',
+            'coalesceGet' => 'inside-default',
+            'issetGuardGet' => 'from-isset',
+            'flag' => false,
+            'condGet' => 'fallback',
             'full' => 'init!',
         ], $decodedUninit);
 
-        // 2. 经映射赋值后序列化，set/get hook 与虚拟属性均输出正确结果
+        // 2. flag=true 时 condGet 会读取未初始化底层存储，此时精准捕获并回退默认空串
+        $uninitFlagTrue = new $fqcn();
+        $uninitFlagTrue->flag = true;
+        $decodedFlagTrue = json_decode((string) json_encode($uninitFlagTrue, JSON_THROW_ON_ERROR), true);
+        $this->assertSame('', $decodedFlagTrue['condGet']);
+
+        // 3. 经映射赋值后序列化，set/get hook 与虚拟属性均输出正确结果
         $mapper = new JsonMapper();
         $mapper->bEnforceMapType = false;
         $mapped = $mapper->simpleMap([
             'display_name' => '  Alice  ',
             'shortSet' => '  Bob  ',
+            'unionBacked' => 42,
+            'constGet' => 'ignored-by-const-get',
+            'coalesceGet' => '  Custom  ',
+            'issetGuardGet' => 'explicit-val',
+            'flag' => true,
+            'condGet' => 'cond-val',
             'write_only_input' => 'ok',
         ], new $fqcn());
         $decodedMapped = json_decode((string) json_encode($mapped, JSON_THROW_ON_ERROR), true);
@@ -342,6 +389,12 @@ PHP;
             'first' => 'written:ok',
             'display_name' => 'Alice',
             'shortSet' => 'Bob',
+            'unionBacked' => '42',
+            'constGet' => 'computed',
+            'coalesceGet' => 'Custom',
+            'issetGuardGet' => 'explicit-val',
+            'flag' => true,
+            'condGet' => 'cond-val',
             'full' => 'written:ok!',
         ], $decodedMapped);
     }
