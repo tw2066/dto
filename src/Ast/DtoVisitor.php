@@ -224,6 +224,7 @@ class DtoVisitor extends NodeVisitorAbstract
                         new Node\Identifier('readHookedProperty'),
                         [
                             new Node\Arg(new Expr\ArrowFunction(['expr' => $propertyFetch])),
+                            new Node\Arg(new Expr\ClassConstFetch(new Name('self'), new Node\Identifier('class'))),
                             new Node\Arg(new Node\Scalar\String_($propertyName)),
                             new Node\Arg($default),
                         ]
@@ -286,13 +287,15 @@ class DtoVisitor extends NodeVisitorAbstract
     }
 
     /**
-     * 判断属性是否为 PHP 8.4 虚拟属性：优先使用 DtoProxyClass 传入的反射元数据，
-     * 直接调用 DtoVisitor 时则按 PHP 8.4 规则从 PropertyHook AST 检测是否引用 $this->propName。
+     * 判断属性是否为 PHP 8.4 虚拟属性：DtoProxyClass 传入的反射元数据具有最终决定权
+     * （例如 parent::$prop::get() 覆盖父类属性时 AST 中无 $this->prop，但反射仍为 backed）；
+     * 仅在反射信息未知（直接调用 DtoVisitor）时按 PHP 8.4 规则从 PropertyHook AST 检测是否引用 $this->propName。
      */
     private function isVirtualPropertyNode(Node\Param|Node\Stmt\Property $node, string $propName): bool
     {
-        if (isset($this->propertyArr[$propName]) && $this->propertyArr[$propName]->isVirtual) {
-            return true;
+        $reflectedVirtual = ($this->propertyArr[$propName] ?? null)?->isVirtual;
+        if ($reflectedVirtual !== null) {
+            return $reflectedVirtual;
         }
         if (! $this->hasPropertyHooks($node)) {
             return false;
@@ -330,7 +333,7 @@ class DtoVisitor extends NodeVisitorAbstract
         }
         // 未携带 hooks AST（例如在 php-parser 4.x 下通过 PropertyInfo 直接构造 DtoVisitor）时回退反射元数据。
         $info = $this->propertyArr[$propName] ?? null;
-        if ($info !== null && $info->hasGetHook && ! $info->isVirtual) {
+        if ($info !== null && $info->hasGetHook && $info->isVirtual !== true) {
             $this->propertiesNeedingInitGuard[$propName] = true;
         }
     }

@@ -69,19 +69,24 @@ class DtoCommon extends JsonMapper
 
     /**
      * 安全读取无默认值的 PHP 8.4 backed get-hook 属性：
-     * 完整保留用户 get hook 自身的计算/控制流返回值，仅在抛出当前属性的未初始化 Error 时回退默认值。
+     * 完整保留用户 get hook 自身的计算/控制流返回值，仅在抛出「当前类」当前属性的未初始化 Error 时回退默认值；
+     * 其他类同名属性（如 get hook 内读取的嵌套对象）未初始化的 Error 原样抛出，避免掩盖业务缺陷。
+     *
+     * @param string $className 声明该属性的类（生成代码中传入 self::class）
      */
-    public static function readHookedProperty(callable $reader, string $propertyName, mixed $default): mixed
+    public static function readHookedProperty(callable $reader, string $className, string $propertyName, mixed $default): mixed
     {
         try {
             return $reader() ?? $default;
         } catch (Error $exception) {
-            if (str_contains($exception->getMessage(), '::$' . $propertyName . ' must not be accessed before initialization')) {
+            $expected = 'Typed property ' . ltrim($className, '\\') . '::$' . $propertyName . ' must not be accessed before initialization';
+            if ($exception->getMessage() === $expected) {
                 return $default;
             }
             throw $exception;
         }
     }
+
     /**
      * 获取PHP类型
      */

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace HyperfTest\DTO\JsonMapper;
 
+use Error;
 use Hyperf\Context\ApplicationContext;
 use Hyperf\Contract\ConfigInterface;
 use Hyperf\Contract\StdoutLoggerInterface;
@@ -30,11 +31,13 @@ use HyperfTest\DTO\Ast\Fixtures\Php84ProxyHooksDto;
 use HyperfTest\DTO\JsonMapper\Fixtures\Php84HookNestedChildDto;
 use HyperfTest\DTO\JsonMapper\Fixtures\Php84PropertyHooksDto;
 use Mockery as m;
+use PhpParser\Node\PropertyHook;
 use PhpParser\NodeTraverser;
 use PhpParser\ParserFactory;
 use PhpParser\PrettyPrinter\Standard;
 use Psr\Container\ContainerInterface;
 use ReflectionClass;
+use ReflectionProperty;
 
 /**
  * PHP 8.4 Property Hooks 与非对称可见性适配测试。
@@ -203,42 +206,137 @@ PHP;
 
         // backed get-hook 无默认值属性生成 readHookedProperty 安全读取，普通属性保持轻量 ?? 表达式
         $this->assertStringContainsString(
-            "\\Hyperf\\DTO\\DtoCommon::readHookedProperty(fn() => \$this->hooked, 'hooked', '')",
+            "\\Hyperf\\DTO\\DtoCommon::readHookedProperty(fn() => \$this->hooked, self::class, 'hooked', '')",
             $output
         );
         $this->assertStringContainsString("'plain' => \$this->plain ?? ''", $output);
-        $this->assertStringNotContainsString("readHookedProperty(fn() => \$this->plain", $output);
+        $this->assertStringNotContainsString('readHookedProperty(fn() => $this->plain', $output);
     }
 
     public function testReadHookedPropertyOnlyCatchesOwnUninitializedError(): void
     {
-        $this->assertSame('ok', DtoCommon::readHookedProperty(static fn () => 'ok', 'x', 'fallback'));
-        $this->assertSame('fallback', DtoCommon::readHookedProperty(static fn () => null, 'x', 'fallback'));
+        $this->assertSame('ok', DtoCommon::readHookedProperty(static fn () => 'ok', 'App\Demo', 'x', 'fallback'));
+        $this->assertSame('fallback', DtoCommon::readHookedProperty(static fn () => null, 'App\Demo', 'x', 'fallback'));
         $this->assertSame(
             'fallback',
             DtoCommon::readHookedProperty(
-                static fn () => throw new \Error('Typed property Demo::$x must not be accessed before initialization'),
+                static fn () => throw new Error('Typed property App\Demo::$x must not be accessed before initialization'),
+                'App\Demo',
                 'x',
                 'fallback'
             )
         );
 
-        // 其他属性的未初始化 Error 或其他业务 Error 不得被吞掉
-        try {
-            DtoCommon::readHookedProperty(
-                static fn () => throw new \Error('Typed property Demo::$other must not be accessed before initialization'),
-                'x',
-                'fallback'
-            );
-            $this->fail('Expected Error for unrelated property to be rethrown');
-        } catch (\Error $e) {
-            $this->assertStringContainsString('$other', $e->getMessage());
+        // 其他属性、其他类同名属性（嵌套对象）、后缀同名类的未初始化 Error 以及其他业务 Error 均不得被吞掉
+        foreach ([
+            'Typed property App\Demo::$other must not be accessed before initialization',
+            'Typed property App\Profile::$x must not be accessed before initialization',
+            'Typed property Other\App\Demo::$x must not be accessed before initialization',
+            'business error',
+        ] as $message) {
+            try {
+                DtoCommon::readHookedProperty(
+                    static fn () => throw new Error($message),
+                    'App\Demo',
+                    'x',
+                    'fallback'
+                );
+                $this->fail('Expected Error to be rethrown: ' . $message);
+            } catch (Error $e) {
+                $this->assertSame($message, $e->getMessage());
+            }
         }
+    }
+
+    public function testReadHookedPropertyRethrowsNestedObjectUninitializedErrorAtRuntime(): void
+    {
+        $this->requirePhp84Fixtures();
+
+        $suffix = bin2hex(random_bytes(4));
+        $outer = 'HookOuter_' . $suffix;
+        $inner = 'HookInner_' . $suffix;
+        eval(<<<PHP
+            namespace HyperfTest\\DTO\\JsonMapper\\Runtime;
+            class {$inner} { public string \$name; }
+            class {$outer} {
+                public {$inner} \$profile;
+                public string \$name { get => \$this->name . '/' . \$this->profile->name; }
+                public function __construct() { \$this->profile = new {$inner}(); }
+            }
+            PHP);
+        $outerFqcn = 'HyperfTest\DTO\JsonMapper\Runtime\\' . $outer;
+        $innerFqcn = 'HyperfTest\DTO\JsonMapper\Runtime\\' . $inner;
+        $object = new $outerFqcn();
+
+        // 当前属性未初始化：回退默认值
+        $this->assertSame('', DtoCommon::readHookedProperty(static fn () => $object->name, $outerFqcn, 'name', ''));
+
+        // 当前属性已初始化、嵌套对象同名属性未初始化：必须原样抛出
+        $object->name = 'n';
+        try {
+            DtoCommon::readHookedProperty(static fn () => $object->name, $outerFqcn, 'name', '');
+            $this->fail('Expected nested uninitialized Error to be rethrown');
+        } catch (Error $e) {
+            $this->assertStringContainsString($innerFqcn . '::$name', $e->getMessage());
+        }
+    }
+
+    public function testDtoVisitorTrustsReflectionForParentHookOverride(): void
+    {
+        if (PHP_VERSION_ID < 80400 || ! class_exists(PropertyHook::class)) {
+            $this->markTestSkipped('PHP 8.4+ and nikic/php-parser ^5.6 are required for parent hook override test.');
+        }
+
+        $suffix = bin2hex(random_bytes(4));
+        $base = 'HookBase_' . $suffix;
+        $child = 'HookChild_' . $suffix;
+        $code = <<<PHP
+            <?php
+            namespace HyperfTest\\DTO\\JsonMapper\\Runtime;
+            class {$base} { public string \$name; }
+            class {$child} extends {$base}
+            {
+                public string \$name {
+                    get => strtoupper(parent::\$name::get());
+                }
+            }
+            PHP;
+
+        // 先加载原始类取反射：AST 中无 \$this->name，但反射判定为 backed
+        eval(substr($code, 5));
+        $childFqcn = 'HyperfTest\DTO\JsonMapper\Runtime\\' . $child;
+        $reflection = new ReflectionProperty($childFqcn, 'name');
+        $this->assertFalse($reflection->isVirtual());
+
+        $info = new PropertyInfo();
+        $info->propertyName = 'name';
+        $info->jsonArrKey = 'name';
+        $info->isVirtual = DtoCommon::isVirtualProperty($reflection);
+        $info->hasGetHook = DtoCommon::hasGetHook($reflection);
+
+        $proxyChild = $child . '_Proxy';
+        $proxyCode = str_replace("class {$child} ", "class {$proxyChild} ", $code);
+        $ast = (new ParserFactory())->createForNewestSupportedVersion()->parse($proxyCode);
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor(new DtoVisitor($proxyChild, ['name' => $info], true, 0));
+        $output = (new Standard(['shortArraySyntax' => true]))->prettyPrintFile($traverser->traverse($ast));
+
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->name, self::class, 'name', '')", $output);
+
+        // 去掉已定义的父类后加载代理子类，未初始化时安全回退、赋值后走 parent get hook
+        $output = preg_replace('/^<\?php\s*/', '', $output);
+        $output = preg_replace('/class ' . $base . '\s*\{[^}]*\}/', '', $output);
+        eval($output);
+        $proxyFqcn = 'HyperfTest\DTO\JsonMapper\Runtime\\' . $proxyChild;
+        $object = new $proxyFqcn();
+        $this->assertSame(['name' => ''], $object->jsonSerialize());
+        $object->name = 'alice';
+        $this->assertSame(['name' => 'ALICE'], $object->jsonSerialize());
     }
 
     public function testDtoVisitorDistinguishesVirtualAndBackedHooksWithPhpParser5(): void
     {
-        if (! class_exists(\PhpParser\Node\PropertyHook::class)) {
+        if (! class_exists(PropertyHook::class)) {
             $this->markTestSkipped('nikic/php-parser ^5.6 is required for PHP 8.4 property hooks AST tests.');
         }
 
@@ -300,7 +398,7 @@ PHP;
 
     public function testDtoProxyClassEndToEndJsonSerializeWithHooks(): void
     {
-        if (PHP_VERSION_ID < 80400 || ! class_exists(\PhpParser\Node\PropertyHook::class)) {
+        if (PHP_VERSION_ID < 80400 || ! class_exists(PropertyHook::class)) {
             $this->markTestSkipped('PHP 8.4+ and nikic/php-parser ^5.6 are required for end-to-end proxy hooks test.');
         }
 
@@ -336,16 +434,16 @@ PHP;
         $this->assertStringNotContainsString("'write_only_input' =>", $proxyCode);
         $this->assertStringNotContainsString('$this->virtualWriteOnly', $proxyCode);
         $this->assertStringContainsString("'display_name' =>", $proxyCode);
-        $this->assertStringContainsString("readHookedProperty(fn() => \$this->name, 'name', '')", $proxyCode);
-        $this->assertStringContainsString("readHookedProperty(fn() => \$this->unionBacked, 'unionBacked', null)", $proxyCode);
-        $this->assertStringNotContainsString("readHookedProperty(fn() => \$this->first", $proxyCode);
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->name, self::class, 'name', '')", $proxyCode);
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->unionBacked, self::class, 'unionBacked', null)", $proxyCode);
+        $this->assertStringNotContainsString('readHookedProperty(fn() => $this->first', $proxyCode);
 
         // 加载为独立类名实测 json_encode() 运行时行为
         $runtimeClass = 'Php84ProxyHooksRuntime_' . bin2hex(random_bytes(4));
         $evalCode = preg_replace('/^<\?php\s*/', '', $proxyCode);
         $evalCode = str_replace('class Php84ProxyHooksDto', 'class ' . $runtimeClass, $evalCode);
         eval($evalCode);
-        $fqcn = 'HyperfTest\\DTO\\Ast\\Fixtures\\' . $runtimeClass;
+        $fqcn = 'HyperfTest\DTO\Ast\Fixtures\\' . $runtimeClass;
 
         // 1. 未初始化时：裸读型 backed get-hook（含联合类型）安全回退；
         //    控制流保护型（constGet / coalesceGet / issetGuardGet / condGet）完整保留 PHP 原生返回值
