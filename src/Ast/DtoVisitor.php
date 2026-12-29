@@ -7,6 +7,7 @@ namespace Hyperf\DTO\Ast;
 use PhpParser\Node;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Name;
+use PhpParser\NodeFinder;
 use PhpParser\NodeVisitorAbstract;
 
 class DtoVisitor extends NodeVisitorAbstract
@@ -61,13 +62,19 @@ class DtoVisitor extends NodeVisitorAbstract
         }
 
         if ($node instanceof Node\Stmt\Property) {
+            $hasHooks = $this->hasPropertyHooks($node);
             foreach ($node->props as $prop) {
                 if (! empty($prop->default)) {
                     continue;
                 }
-                $default = $this->createDefaultValue($node, $prop->name->name, ! $node->isReadonly());
-                // readonly 声明属性不能携带默认值，但仍需保留序列化元数据。
-                if ($this->dtoDefaultValueLevel > 0 && ! $node->isReadonly() && $default !== null) {
+                $propName = $prop->name->name;
+                $isVirtual = $this->isVirtualPropertyNode($node, $propName);
+                $canInjectDefault = ! $node->isReadonly() && ! $isVirtual;
+                // hooked 非空类类型不自动改写为可空 ?Class，避免破坏 hook 签名契约。
+                $canRewriteToNullable = $canInjectDefault && ! $hasHooks;
+                $default = $this->createDefaultValue($node, $propName, $canRewriteToNullable);
+                // readonly 与虚拟 hooked 属性不能携带默认值；backed hooked 属性允许默认值注入。
+                if ($this->dtoDefaultValueLevel > 0 && $canInjectDefault && $default !== null) {
                     $prop->default = $default;
                 }
             }
@@ -77,8 +84,13 @@ class DtoVisitor extends NodeVisitorAbstract
         // 带可见性修饰符的构造器参数即 promoted 属性。
         if ($node instanceof Node\Param && $node->flags !== 0 && $node->var instanceof Expr\Variable
             && is_string($node->var->name) && empty($node->default)) {
-            $default = $this->createDefaultValue($node, $node->var->name, true);
-            if ($this->dtoDefaultValueLevel > 0 && $default !== null) {
+            $propName = $node->var->name;
+            $hasHooks = $this->hasPropertyHooks($node);
+            $isVirtual = $this->isVirtualPropertyNode($node, $propName);
+            $canInjectDefault = ! $isVirtual;
+            $canRewriteToNullable = $canInjectDefault && ! $hasHooks;
+            $default = $this->createDefaultValue($node, $propName, $canRewriteToNullable);
+            if ($this->dtoDefaultValueLevel > 0 && $canInjectDefault && $default !== null) {
                 $node->default = $default;
             }
         }
@@ -199,6 +211,24 @@ class DtoVisitor extends NodeVisitorAbstract
                     $propertyFetch,
                     $default
                 );
+                // backed 且无默认值的 get hook 属性在未初始化时执行 ?? 会触发 get hook 抛 Error，
+                // 通过 ReflectionProperty::isInitialized() 先行守卫，普通属性零开销。
+                if ($property->hasGetHook && ! $property->isVirtual
+                    && array_key_exists($propertyName, $this->jsonSerializeNotDefaultValue)
+                ) {
+                    $isInitialized = new Expr\MethodCall(
+                        new Expr\New_(
+                            new Name\FullyQualified('ReflectionProperty'),
+                            [
+                                new Node\Arg(new Expr\Variable('this')),
+                                new Node\Arg(new Node\Scalar\String_($propertyName)),
+                            ]
+                        ),
+                        new Node\Identifier('isInitialized'),
+                        [new Node\Arg(new Expr\Variable('this'))]
+                    );
+                    $propertyFetch = new Expr\Ternary($isInitialized, $propertyFetch, $default);
+                }
             }
             $key = new Node\Scalar\String_($keyName);
             $arrayItem[] = new Expr\ArrayItem($propertyFetch, $key);
@@ -240,5 +270,49 @@ class DtoVisitor extends NodeVisitorAbstract
     private function isTargetClass(Node\Stmt\Class_ $class): bool
     {
         return $class->name?->toString() === $this->classShortName;
+    }
+
+    /**
+     * 仅在 php-parser 5.3+ 存在真实 hooks 节点时返回 true。
+     */
+    private function hasPropertyHooks(Node\Param|Node\Stmt\Property $node): bool
+    {
+        return property_exists($node, 'hooks') && is_array($node->hooks) && $node->hooks !== [];
+    }
+
+    /**
+     * 判断属性是否为 PHP 8.4 虚拟属性：优先使用 DtoProxyClass 传入的反射元数据，
+     * 直接调用 DtoVisitor 时则按 PHP 8.4 规则从 PropertyHook AST 检测是否引用 $this->propName。
+     */
+    private function isVirtualPropertyNode(Node\Param|Node\Stmt\Property $node, string $propName): bool
+    {
+        if (isset($this->propertyArr[$propName]) && $this->propertyArr[$propName]->isVirtual) {
+            return true;
+        }
+        if (! $this->hasPropertyHooks($node)) {
+            return false;
+        }
+        $finder = new NodeFinder();
+        /** @var array $hooks */
+        $hooks = $node->hooks;
+        foreach ($hooks as $hook) {
+            // PHP 8.4 短箭头 set => expr 隐式写入底层存储，属于 backed 属性。
+            if ($hook instanceof Node
+                && property_exists($hook, 'name') && $hook->name instanceof Node\Identifier
+                && property_exists($hook, 'body')
+                && $hook->name->toLowerString() === 'set'
+                && $hook->body instanceof Expr
+            ) {
+                return false;
+            }
+        }
+        $hasBackingAccess = $finder->findFirst($hooks, static function (Node $inner) use ($propName): bool {
+            return $inner instanceof Expr\PropertyFetch
+                && $inner->var instanceof Expr\Variable
+                && $inner->var->name === 'this'
+                && $inner->name instanceof Node\Identifier
+                && $inner->name->toString() === $propName;
+        }) !== null;
+        return ! $hasBackingAccess;
     }
 }

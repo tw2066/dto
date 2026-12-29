@@ -752,10 +752,10 @@ class JsonMapper
         }
 
         if ($rprop !== null) {
-            if ($rprop->isStatic() || $rprop->isReadOnly()) {
+            if ($rprop->isStatic() || $rprop->isReadOnly() || DtoCommon::isReadOnlyVirtualProperty($rprop)) {
                 return [true, null, null, false];
             }
-            if ($rprop->isPublic() || $this->bIgnoreVisibility) {
+            if ($this->isPropertyWritableByVisibility($rprop)) {
                 $docblock = $rprop->getDocComment();
                 if ($docblock === false && $class->hasMethod('__construct')) {
                     $docblock = $class->getMethod('__construct')->getDocComment();
@@ -1207,6 +1207,20 @@ class JsonMapper
     private function getPropertyManager(): PropertyManager
     {
         return $this->propertyManager ??= new PropertyManager(new DtoCommon(), new PropertyEnum());
+    }
+
+    /**
+     * 判断属性是否允许按可见性写入（兼容 PHP 8.4 非对称可见性 private(set)/protected(set)）。
+     */
+    private function isPropertyWritableByVisibility(ReflectionProperty $property): bool
+    {
+        if ($this->bIgnoreVisibility) {
+            return true;
+        }
+        if (! $property->isPublic()) {
+            return false;
+        }
+        return ! DtoCommon::isAsymmetricNonPublicSet($property);
     }
 
     /**

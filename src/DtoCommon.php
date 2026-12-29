@@ -12,6 +12,60 @@ use ReflectionProperty;
 class DtoCommon extends JsonMapper
 {
     /**
+     * PHP 8.4 虚拟属性（未引用底层存储的 hooked 属性）无法拥有默认值。
+     */
+    public static function isVirtualProperty(ReflectionProperty $property): bool
+    {
+        if (PHP_VERSION_ID < 80400) {
+            return false;
+        }
+        return $property->isVirtual();
+    }
+
+    /**
+     * PHP 8.4 虚拟只读属性（仅定义 get hook、无 set hook）无法写入。
+     */
+    public static function isReadOnlyVirtualProperty(ReflectionProperty $property): bool
+    {
+        if (PHP_VERSION_ID < 80400) {
+            return false;
+        }
+        return $property->isVirtual() && ! isset($property->getHooks()['set']);
+    }
+
+    /**
+     * PHP 8.4 虚拟只写属性（仅定义 set hook、无 get hook）直接读取会抛出 write-only Error。
+     */
+    public static function isWriteOnlyVirtualProperty(ReflectionProperty $property): bool
+    {
+        if (PHP_VERSION_ID < 80400) {
+            return false;
+        }
+        return $property->isVirtual() && ! isset($property->getHooks()['get']);
+    }
+
+    /**
+     * PHP 8.4 属性是否定义了 get hook（未初始化的 backed get hook 使用 ?? 会触发未初始化 Error）。
+     */
+    public static function hasGetHook(ReflectionProperty $property): bool
+    {
+        if (PHP_VERSION_ID < 80400) {
+            return false;
+        }
+        return isset($property->getHooks()['get']);
+    }
+
+    /**
+     * PHP 8.4 非对称可见性（public private(set) / protected(set)），默认不允许外部写入。
+     */
+    public static function isAsymmetricNonPublicSet(ReflectionProperty $property): bool
+    {
+        if (PHP_VERSION_ID < 80400) {
+            return false;
+        }
+        return $property->isPrivateSet() || $property->isProtectedSet();
+    }
+    /**
      * 获取PHP类型
      */
     public function getTypeName(ReflectionParameter|ReflectionProperty $rprop): string

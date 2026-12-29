@@ -1,0 +1,380 @@
+<?php
+
+declare(strict_types=1);
+
+namespace HyperfTest\DTO\JsonMapper;
+
+use Hyperf\Context\ApplicationContext;
+use Hyperf\Contract\ConfigInterface;
+use Hyperf\Contract\StdoutLoggerInterface;
+use Hyperf\DTO\Annotation\Dto;
+use Hyperf\DTO\Annotation\JSONField;
+use Hyperf\DTO\Annotation\Validation\Required;
+use Hyperf\DTO\Ast\DtoProxyClass;
+use Hyperf\DTO\Ast\DtoVisitor;
+use Hyperf\DTO\Ast\PropertyInfo;
+use Hyperf\DTO\DtoCommon;
+use Hyperf\DTO\DtoConfig;
+use Hyperf\DTO\DtoValidation;
+use Hyperf\DTO\JsonMapper;
+use Hyperf\DTO\Scan\PropertyEnum;
+use Hyperf\DTO\Scan\PropertyManager;
+use Hyperf\DTO\Scan\ValidationManager;
+use Hyperf\Translation\Translator;
+use Hyperf\Validation\Contract\ValidatorFactoryInterface;
+use Hyperf\Validation\ValidationException;
+use Hyperf\Validation\ValidatorFactory;
+use HyperfTest\DTO\AbstractTestCase;
+use HyperfTest\DTO\Annotation\Validation\FakeTranslatorLoader;
+use HyperfTest\DTO\Ast\Fixtures\Php84ProxyHooksDto;
+use HyperfTest\DTO\JsonMapper\Fixtures\Php84HookNestedChildDto;
+use HyperfTest\DTO\JsonMapper\Fixtures\Php84PropertyHooksDto;
+use Mockery as m;
+use PhpParser\NodeTraverser;
+use PhpParser\ParserFactory;
+use PhpParser\PrettyPrinter\Standard;
+use Psr\Container\ContainerInterface;
+use ReflectionClass;
+
+/**
+ * PHP 8.4 Property Hooks 与非对称可见性适配测试。
+ *
+ * @internal
+ * @coversNothing
+ */
+class Php84PropertyHooksTest extends AbstractTestCase
+{
+    public function testBackedAndVirtualPropertyHooksMapping(): void
+    {
+        $this->requirePhp84Fixtures();
+
+        $mapper = new JsonMapper();
+        $mapper->bEnforceMapType = false;
+
+        $dto = $mapper->simpleMap([
+            'url' => '  https://example.com  ',
+            'virtualWrite' => 'hooked',
+            // 虚拟只读 get-only 属性不可写，必须静默忽略而不是抛出 read-only Error
+            'full' => 'should-not-throw',
+            // private hook 属性默认不可写
+            'secretUrl' => '  https://secret.test  ',
+        ], new Php84PropertyHooksDto());
+
+        $this->assertSame('https://example.com', $dto->url);
+        $this->assertSame('from-virtual:hooked', $dto->first);
+        $this->assertSame('from-virtual:hooked!', $dto->full);
+        $this->assertSame('keep', $dto->readSecretUrl());
+
+        // 开启 bIgnoreVisibility 时，private hook 属性可写入并触发 set hook，但虚拟只读属性仍然不可写
+        $ignoreMapper = new JsonMapper();
+        $ignoreMapper->bEnforceMapType = false;
+        $ignoreMapper->bIgnoreVisibility = true;
+
+        $dto2 = $ignoreMapper->simpleMap([
+            'secretUrl' => '  https://secret.test  ',
+            'full' => 'still-read-only',
+        ], new Php84PropertyHooksDto());
+
+        $this->assertSame('https://secret.test', $dto2->readSecretUrl());
+        $this->assertSame('init!', $dto2->full);
+    }
+
+    public function testAsymmetricVisibilityIsRespectedUnlessIgnoringVisibility(): void
+    {
+        $this->requirePhp84Fixtures();
+
+        $mapper = new JsonMapper();
+        $mapper->bEnforceMapType = false;
+
+        $dto = $mapper->simpleMap([
+            'privateSetCode' => 'tampered-priv',
+            'protectedSetCode' => 'tampered-prot',
+        ], new Php84PropertyHooksDto());
+
+        $this->assertSame('init-priv', $dto->privateSetCode);
+        $this->assertSame('init-prot', $dto->protectedSetCode);
+
+        $ignoreMapper = new JsonMapper();
+        $ignoreMapper->bEnforceMapType = false;
+        $ignoreMapper->bIgnoreVisibility = true;
+
+        $dto2 = $ignoreMapper->simpleMap([
+            'privateSetCode' => 'allowed-priv',
+            'protectedSetCode' => 'allowed-prot',
+        ], new Php84PropertyHooksDto());
+
+        $this->assertSame('allowed-priv', $dto2->privateSetCode);
+        $this->assertSame('allowed-prot', $dto2->protectedSetCode);
+    }
+
+    public function testReadOnlyVirtualAndAsymmetricNestedPropertiesMatchMappingValidation(): void
+    {
+        $this->requirePhp84Fixtures();
+
+        $propertyManager = new PropertyManager(new DtoCommon(), new PropertyEnum());
+        $all = $propertyManager->getPropertyByClass(Php84PropertyHooksDto::class);
+        $notSimple = $propertyManager->getPropertyAndNotSimpleType(Php84PropertyHooksDto::class);
+
+        // 元数据保留供文档展示，但只读虚拟属性与无 setter 的 private(set)/protected(set) 不进入 notSimpleClass
+        $this->assertArrayHasKey('computedChild', $all);
+        $this->assertSame(Php84HookNestedChildDto::class, $all['computedChild']->className);
+        $this->assertArrayNotHasKey('computedChild', $notSimple);
+        $this->assertArrayNotHasKey('privateSetChild', $notSimple);
+        $this->assertArrayNotHasKey('protectedSetChild', $notSimple);
+        // 普通可写属性与带公开 setter 的 private(set) 属性正常进入嵌套校验
+        $this->assertArrayHasKey('writableChild', $notSimple);
+        $this->assertArrayHasKey('privateSetWithSetter', $notSimple);
+
+        $validation = $this->makeDtoValidation($propertyManager);
+        (new Required())->collectProperty(Php84HookNestedChildDto::class, 'title');
+
+        // 不可写的 computedChild / privateSetChild / protectedSetChild 传入空数组不应触发 Required 校验失败
+        $validation->validate(Php84PropertyHooksDto::class, [
+            'computedChild' => [],
+            'privateSetChild' => [],
+            'protectedSetChild' => [],
+            'writableChild' => ['title' => 'valid'],
+            'privateSetWithSetter' => ['title' => 'valid'],
+        ]);
+
+        // 带公开 setter 的 privateSetWithSetter 仍正常触发嵌套 Required 校验
+        $this->expectException(ValidationException::class);
+        $validation->validate(Php84PropertyHooksDto::class, [
+            'privateSetWithSetter' => [],
+        ]);
+    }
+
+    public function testDtoCommonHookReflectionHelpers(): void
+    {
+        $this->requirePhp84Fixtures();
+
+        $rc = new ReflectionClass(Php84PropertyHooksDto::class);
+
+        $this->assertTrue(DtoCommon::isVirtualProperty($rc->getProperty('virtualWrite')));
+        $this->assertTrue(DtoCommon::isWriteOnlyVirtualProperty($rc->getProperty('virtualWrite')));
+        $this->assertFalse(DtoCommon::isReadOnlyVirtualProperty($rc->getProperty('virtualWrite')));
+        $this->assertFalse(DtoCommon::hasGetHook($rc->getProperty('virtualWrite')));
+
+        $this->assertTrue(DtoCommon::isVirtualProperty($rc->getProperty('full')));
+        $this->assertTrue(DtoCommon::isReadOnlyVirtualProperty($rc->getProperty('full')));
+        $this->assertFalse(DtoCommon::isWriteOnlyVirtualProperty($rc->getProperty('full')));
+        $this->assertTrue(DtoCommon::hasGetHook($rc->getProperty('full')));
+
+        $this->assertFalse(DtoCommon::isVirtualProperty($rc->getProperty('url')));
+        $this->assertTrue(DtoCommon::hasGetHook($rc->getProperty('url')));
+        $this->assertFalse(DtoCommon::isReadOnlyVirtualProperty($rc->getProperty('url')));
+        $this->assertFalse(DtoCommon::isWriteOnlyVirtualProperty($rc->getProperty('url')));
+
+        $this->assertTrue(DtoCommon::isAsymmetricNonPublicSet($rc->getProperty('privateSetCode')));
+        $this->assertTrue(DtoCommon::isAsymmetricNonPublicSet($rc->getProperty('protectedSetCode')));
+        $this->assertFalse(DtoCommon::isAsymmetricNonPublicSet($rc->getProperty('first')));
+    }
+
+    public function testDtoVisitorGeneratesIsInitializedGuardForBackedGetHook(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace AstDemo;
+
+class HookGuardDemo
+{
+    public string $hooked;
+    public string $plain;
+}
+PHP;
+        $hookedInfo = new PropertyInfo();
+        $hookedInfo->propertyName = 'hooked';
+        $hookedInfo->jsonArrKey = 'hooked';
+        $hookedInfo->hasGetHook = true;
+        $hookedInfo->isVirtual = false;
+
+        $plainInfo = new PropertyInfo();
+        $plainInfo->propertyName = 'plain';
+        $plainInfo->jsonArrKey = 'plain';
+
+        $parser = (new ParserFactory())->createForNewestSupportedVersion();
+        $ast = $parser->parse($code);
+        $visitor = new DtoVisitor('HookGuardDemo', ['hooked' => $hookedInfo, 'plain' => $plainInfo], true, 0);
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor($visitor);
+        $ast = $traverser->traverse($ast);
+        $output = (new Standard(['shortArraySyntax' => true]))->prettyPrintFile($ast);
+
+        // backed get-hook 无默认值属性生成 isInitialized 守卫，普通属性保持轻量 ?? 表达式
+        $this->assertStringContainsString(
+            "(new \\ReflectionProperty(\$this, 'hooked'))->isInitialized(\$this) ? \$this->hooked ?? '' : ''",
+            $output
+        );
+        $this->assertStringContainsString("'plain' => \$this->plain ?? ''", $output);
+        $this->assertStringNotContainsString("ReflectionProperty(\$this, 'plain')", $output);
+    }
+
+    public function testDtoVisitorDistinguishesVirtualAndBackedHooksWithPhpParser5(): void
+    {
+        if (! class_exists(\PhpParser\Node\PropertyHook::class)) {
+            $this->markTestSkipped('nikic/php-parser ^5.6 is required for PHP 8.4 property hooks AST tests.');
+        }
+
+        $code = <<<'PHP'
+<?php
+
+namespace AstDemo;
+
+class RealHookDemo
+{
+    public string $backedGetSet {
+        get => $this->backedGetSet;
+        set => trim($value);
+    }
+    public string $backedShortSet {
+        set => trim($value);
+    }
+    public \AstDemo\Address $backedObj {
+        get => $this->backedObj;
+        set => $this->backedObj = $value;
+    }
+    public string $virtualGet {
+        get => 'computed';
+    }
+    public string $virtualSet {
+        set {
+            $this->backedGetSet = $value;
+        }
+    }
+}
+PHP;
+        $props = [];
+        foreach (['backedGetSet', 'backedShortSet', 'backedObj', 'virtualGet', 'virtualSet'] as $name) {
+            $info = new PropertyInfo();
+            $info->propertyName = $name;
+            $info->jsonArrKey = $name;
+            $props[$name] = $info;
+        }
+
+        $parser = (new ParserFactory())->createForNewestSupportedVersion();
+        $ast = $parser->parse($code);
+        $visitor = new DtoVisitor('RealHookDemo', $props, false, 2);
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor($visitor);
+        $ast = $traverser->traverse($ast);
+        $output = (new Standard(['shortArraySyntax' => true]))->prettyPrintFile($ast);
+
+        // backed 标量 hooked 属性在 level=2 下正常注入默认值
+        $this->assertStringContainsString("public string \$backedGetSet = '' {", $output);
+        $this->assertStringContainsString("public string \$backedShortSet = '' {", $output);
+        // backed 非空类 hooked 属性不被改写为可空 ?Address
+        $this->assertStringContainsString('public \AstDemo\Address $backedObj {', $output);
+        // virtual hooked 属性禁止注入默认值
+        $this->assertStringContainsString('public string $virtualGet {', $output);
+        $this->assertStringContainsString('public string $virtualSet {', $output);
+        $this->assertStringNotContainsString('$virtualGet =', $output);
+        $this->assertStringNotContainsString('$virtualSet =', $output);
+    }
+
+    public function testDtoProxyClassEndToEndJsonSerializeWithHooks(): void
+    {
+        if (PHP_VERSION_ID < 80400 || ! class_exists(\PhpParser\Node\PropertyHook::class)) {
+            $this->markTestSkipped('PHP 8.4+ and nikic/php-parser ^5.6 are required for end-to-end proxy hooks test.');
+        }
+
+        require_once dirname(__DIR__) . '/Ast/Fixtures/Php84ProxyHooksDto.php';
+
+        (new Dto())->collectClass(Php84ProxyHooksDto::class);
+        (new JSONField('display_name'))->collectProperty(Php84ProxyHooksDto::class, 'name');
+        (new JSONField('write_only_input'))->collectProperty(Php84ProxyHooksDto::class, 'virtualWriteOnly');
+
+        $proxyDir = $this->createTempDir();
+        $config = m::mock(ConfigInterface::class);
+        $config->shouldReceive('get')->withAnyArgs()->andReturn(null)->byDefault();
+        $config->shouldReceive('get')->with('scan_cacheable', false)->andReturn(false)->byDefault();
+        $config->shouldReceive('get')->with('dto', [])->andReturn([
+            'proxy_dir' => $proxyDir . '/',
+            'dto_default_value_level' => 0,
+        ])->byDefault();
+        $config->shouldReceive('get')->with('api_docs', [])->andReturn([])->byDefault();
+
+        $proxyClass = new class(new DtoConfig($config)) extends DtoProxyClass {
+            public function exposeGenProxyFile(): void
+            {
+                $this->genProxyFile();
+            }
+        };
+        $proxyClass->exposeGenProxyFile();
+
+        $proxyFile = $proxyDir . '/' . str_replace('\\', '_', Php84ProxyHooksDto::class) . '.dto.proxy.php';
+        $this->assertFileExists($proxyFile);
+        $proxyCode = (string) file_get_contents($proxyFile);
+
+        // 虚拟只写属性已排除出 jsonSerialize，backed get-hook 属性带 isInitialized 守卫
+        $this->assertStringNotContainsString("'write_only_input' =>", $proxyCode);
+        $this->assertStringNotContainsString('$this->virtualWriteOnly', $proxyCode);
+        $this->assertStringContainsString("'display_name' =>", $proxyCode);
+        $this->assertStringContainsString("ReflectionProperty(\$this, 'name'))->isInitialized(\$this)", $proxyCode);
+
+        // 加载为独立类名实测 json_encode() 运行时行为
+        $runtimeClass = 'Php84ProxyHooksRuntime_' . bin2hex(random_bytes(4));
+        $evalCode = preg_replace('/^<\?php\s*/', '', $proxyCode);
+        $evalCode = str_replace('class Php84ProxyHooksDto', 'class ' . $runtimeClass, $evalCode);
+        eval($evalCode);
+        $fqcn = 'HyperfTest\\DTO\\Ast\\Fixtures\\' . $runtimeClass;
+
+        // 1. 未初始化 backed get-hook 属性序列化不抛 Error，返回默认空串
+        $uninit = new $fqcn();
+        $decodedUninit = json_decode((string) json_encode($uninit, JSON_THROW_ON_ERROR), true);
+        $this->assertSame([
+            'first' => 'init',
+            'display_name' => '',
+            'shortSet' => '',
+            'full' => 'init!',
+        ], $decodedUninit);
+
+        // 2. 经映射赋值后序列化，set/get hook 与虚拟属性均输出正确结果
+        $mapper = new JsonMapper();
+        $mapper->bEnforceMapType = false;
+        $mapped = $mapper->simpleMap([
+            'display_name' => '  Alice  ',
+            'shortSet' => '  Bob  ',
+            'write_only_input' => 'ok',
+        ], new $fqcn());
+        $decodedMapped = json_decode((string) json_encode($mapped, JSON_THROW_ON_ERROR), true);
+        $this->assertSame([
+            'first' => 'written:ok',
+            'display_name' => 'Alice',
+            'shortSet' => 'Bob',
+            'full' => 'written:ok!',
+        ], $decodedMapped);
+    }
+
+    private function requirePhp84Fixtures(): void
+    {
+        if (PHP_VERSION_ID < 80400) {
+            $this->markTestSkipped('PHP 8.4+ is required for property hooks and asymmetric visibility tests.');
+        }
+        require_once __DIR__ . '/Fixtures/Php84PropertyHooksFixtures.php';
+    }
+
+    private function makeDtoValidation(PropertyManager $propertyManager): DtoValidation
+    {
+        $translator = new Translator(new FakeTranslatorLoader(), 'en');
+        $validatorFactory = new ValidatorFactory($translator);
+        $container = new class($validatorFactory) implements ContainerInterface {
+            public function __construct(private ValidatorFactoryInterface $validatorFactory)
+            {
+            }
+
+            public function get(string $id)
+            {
+                return $id === ValidatorFactoryInterface::class ? $this->validatorFactory : null;
+            }
+
+            public function has(string $id): bool
+            {
+                return $id === ValidatorFactoryInterface::class || $id === StdoutLoggerInterface::class;
+            }
+        };
+        ApplicationContext::setContainer($container);
+
+        return new DtoValidation($propertyManager, new ValidationManager());
+    }
+}
