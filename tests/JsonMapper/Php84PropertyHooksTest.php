@@ -27,6 +27,7 @@ use Hyperf\Validation\ValidationException;
 use Hyperf\Validation\ValidatorFactory;
 use HyperfTest\DTO\AbstractTestCase;
 use HyperfTest\DTO\Annotation\Validation\FakeTranslatorLoader;
+use HyperfTest\DTO\Ast\Fixtures\Php84InheritedHooksChildDto;
 use HyperfTest\DTO\Ast\Fixtures\Php84ProxyHooksDto;
 use HyperfTest\DTO\JsonMapper\Fixtures\Php84HookNestedChildDto;
 use HyperfTest\DTO\JsonMapper\Fixtures\Php84PropertyHooksDto;
@@ -394,6 +395,85 @@ PHP;
         $this->assertStringContainsString('public string $virtualSet {', $output);
         $this->assertStringNotContainsString('$virtualGet =', $output);
         $this->assertStringNotContainsString('$virtualSet =', $output);
+    }
+
+    public function testDtoProxyClassGuardsInheritedAndTraitHookedProperties(): void
+    {
+        if (PHP_VERSION_ID < 80400) {
+            $this->markTestSkipped('PHP 8.4+ is required for inherited property hooks proxy test.');
+        }
+
+        require_once dirname(__DIR__) . '/Ast/Fixtures/Php84ProxyHooksDto.php';
+        require_once dirname(__DIR__) . '/Ast/Fixtures/Php84HookedTrait.php';
+        require_once dirname(__DIR__) . '/Ast/Fixtures/Php84InheritedHooksChildDto.php';
+
+        (new Dto())->collectClass(Php84InheritedHooksChildDto::class);
+        (new JSONField('own_field'))->collectProperty(Php84InheritedHooksChildDto::class, 'own');
+
+        $proxyDir = $this->createTempDir();
+        $config = m::mock(ConfigInterface::class);
+        $config->shouldReceive('get')->withAnyArgs()->andReturn(null)->byDefault();
+        $config->shouldReceive('get')->with('scan_cacheable', false)->andReturn(false)->byDefault();
+        $config->shouldReceive('get')->with('dto', [])->andReturn([
+            'proxy_dir' => $proxyDir . '/',
+            'dto_default_value_level' => 0,
+        ])->byDefault();
+        $config->shouldReceive('get')->with('api_docs', [])->andReturn([])->byDefault();
+
+        $proxyClass = new class(new DtoConfig($config)) extends DtoProxyClass {
+            public function exposeGenProxyFile(): void
+            {
+                $this->genProxyFile();
+            }
+        };
+        $proxyClass->exposeGenProxyFile();
+
+        $proxyFile = $proxyDir . '/' . str_replace('\\', '_', Php84InheritedHooksChildDto::class) . '.dto.proxy.php';
+        $this->assertFileExists($proxyFile);
+        $proxyCode = (string) file_get_contents($proxyFile);
+
+        // 继承自父类的 backed get-hook：按父类声明类精确匹配；trait 属性：声明类即当前类
+        $parentClass = '\\' . Php84ProxyHooksDto::class . '::class';
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->name, {$parentClass}, 'name', null)", $proxyCode);
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->unionBacked, {$parentClass}, 'unionBacked', null)", $proxyCode);
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->condGet, {$parentClass}, 'condGet', null)", $proxyCode);
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->traitName, self::class, 'traitName', null)", $proxyCode);
+        // 有默认值 / 虚拟 / 无 get hook 的继承属性及自身普通属性保持 ?? 轻量表达式
+        $this->assertStringContainsString("'first' => \$this->first ?? null", $proxyCode);
+        $this->assertStringContainsString("'full' => \$this->full ?? null", $proxyCode);
+        $this->assertStringContainsString("'shortSet' => \$this->shortSet ?? null", $proxyCode);
+        $this->assertStringContainsString("'own_field' => \$this->own ?? null", $proxyCode);
+        $this->assertStringNotContainsString('$this->virtualWriteOnly', $proxyCode);
+
+        $runtimeClass = 'Php84InheritedHooksRuntime_' . bin2hex(random_bytes(4));
+        $evalCode = preg_replace('/^<\?php\s*/', '', $proxyCode);
+        $evalCode = str_replace('class Php84InheritedHooksChildDto', 'class ' . $runtimeClass, $evalCode);
+        eval($evalCode);
+        $fqcn = 'HyperfTest\DTO\Ast\Fixtures\\' . $runtimeClass;
+
+        // 未初始化时：父类/trait 的裸读型 backed get-hook 安全回退，控制流型保留原生返回值
+        $decoded = json_decode((string) json_encode(new $fqcn(), JSON_THROW_ON_ERROR), true);
+        $this->assertNull($decoded['name']);
+        $this->assertNull($decoded['unionBacked']);
+        $this->assertNull($decoded['traitName']);
+        $this->assertSame('computed', $decoded['constGet']);
+        $this->assertSame('inside-default', $decoded['coalesceGet']);
+        $this->assertSame('fallback', $decoded['condGet']);
+        $this->assertSame('init!', $decoded['full']);
+        $this->assertSame('own', $decoded['own_field']);
+
+        // 父类 condGet 在 flag=true 时读取未初始化底层存储：错误类名为父类，仍被精准捕获
+        $flagTrue = new $fqcn();
+        $flagTrue->flag = true;
+        $this->assertNull(json_decode((string) json_encode($flagTrue, JSON_THROW_ON_ERROR), true)['condGet']);
+
+        // 赋值后 set/get hook 正常生效
+        $assigned = new $fqcn();
+        $assigned->name = '  Bob  ';
+        $assigned->traitName = '  Tr  ';
+        $decodedAssigned = json_decode((string) json_encode($assigned, JSON_THROW_ON_ERROR), true);
+        $this->assertSame('Bob', $decodedAssigned['name']);
+        $this->assertSame('Tr', $decodedAssigned['traitName']);
     }
 
     public function testDtoProxyClassEndToEndJsonSerializeWithHooks(): void

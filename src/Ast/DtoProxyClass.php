@@ -156,6 +156,8 @@ class DtoProxyClass
                 $propertyInfo->propertyName = $propertyName;
                 $propertyInfo->isVirtual = DtoCommon::isVirtualProperty($property);
                 $propertyInfo->hasGetHook = DtoCommon::hasGetHook($property);
+                $propertyInfo->declaringClass = $property->getDeclaringClass()->getName();
+                $propertyInfo->hasDefaultValue = $property->hasDefaultValue();
 
                 $getMethodName = \Hyperf\Support\getter($property->name);
                 if ($rc->hasMethod($getMethodName)) {

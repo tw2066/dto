@@ -31,6 +31,9 @@ class DtoVisitor extends NodeVisitorAbstract
     /** @var array<string, true> 最终无默认值且带 get hook 的 backed 属性（需安全读取兜底） */
     private array $propertiesNeedingInitGuard = [];
 
+    /** @var array<string, true> 目标类自身 AST 中声明的属性（含 promoted），其余属性来自父类或 trait */
+    private array $declaredPropertyNames = [];
+
     /**
      * @param PropertyInfo[] $propertyArr
      */
@@ -67,6 +70,7 @@ class DtoVisitor extends NodeVisitorAbstract
         if ($node instanceof Node\Stmt\Property) {
             $hasHooks = $this->hasPropertyHooks($node);
             foreach ($node->props as $prop) {
+                $this->declaredPropertyNames[$prop->name->name] = true;
                 if (! empty($prop->default)) {
                     continue;
                 }
@@ -88,6 +92,9 @@ class DtoVisitor extends NodeVisitorAbstract
         }
 
         // 带可见性修饰符的构造器参数即 promoted 属性。
+        if ($node instanceof Node\Param && $node->flags !== 0 && $node->var instanceof Expr\Variable && is_string($node->var->name)) {
+            $this->declaredPropertyNames[$node->var->name] = true;
+        }
         if ($node instanceof Node\Param && $node->flags !== 0 && $node->var instanceof Expr\Variable
             && is_string($node->var->name) && empty($node->default)) {
             $propName = $node->var->name;
@@ -218,13 +225,14 @@ class DtoVisitor extends NodeVisitorAbstract
                 $default = $this->normalizeValue($value);
                 // 无默认值的 backed get-hook 属性由运行时精准捕获当前属性未初始化 Error 并回退默认值，
                 // 完整保留条件式/控制流 get hook 的原生返回值；普通属性保持 ?? 零开销。
-                if (isset($this->propertiesNeedingInitGuard[$propertyName])) {
+                $guardClass = $this->resolveInitGuardClass($property);
+                if ($guardClass !== null) {
                     $propertyFetch = new Expr\StaticCall(
                         new Name\FullyQualified('Hyperf\DTO\DtoCommon'),
                         new Node\Identifier('readHookedProperty'),
                         [
                             new Node\Arg(new Expr\ArrowFunction(['expr' => $propertyFetch])),
-                            new Node\Arg(new Expr\ClassConstFetch(new Name('self'), new Node\Identifier('class'))),
+                            new Node\Arg($guardClass),
                             new Node\Arg(new Node\Scalar\String_($propertyName)),
                             new Node\Arg($default),
                         ]
@@ -276,6 +284,29 @@ class DtoVisitor extends NodeVisitorAbstract
     private function isTargetClass(Node\Stmt\Class_ $class): bool
     {
         return $class->name?->toString() === $this->classShortName;
+    }
+
+    /**
+     * 返回安全读取守卫使用的「属性声明类」表达式（用于精确匹配未初始化 Error），null 表示无需守卫：
+     * - 目标类自身 AST 声明的属性：以 AST 分析结果为准（会考虑已注入的默认值），声明类为 self::class；
+     * - 继承自父类或 trait 引入、未在当前类 AST 中重声明的属性：依据反射元数据，
+     *   backed get-hook 且无默认值时守卫；父类属性的未初始化 Error 中类名为父类，trait 属性则为当前类。
+     */
+    private function resolveInitGuardClass(PropertyInfo $property): ?Expr
+    {
+        $propertyName = $property->propertyName;
+        $selfClass = new Expr\ClassConstFetch(new Name('self'), new Node\Identifier('class'));
+        if (isset($this->declaredPropertyNames[$propertyName])) {
+            return isset($this->propertiesNeedingInitGuard[$propertyName]) ? $selfClass : null;
+        }
+        if (! $property->hasGetHook || $property->isVirtual !== false || $property->hasDefaultValue) {
+            return null;
+        }
+        $declaringClass = $property->declaringClass === null ? null : ltrim($property->declaringClass, '\\');
+        if ($declaringClass === null || $declaringClass === ltrim($this->classname, '\\')) {
+            return $selfClass;
+        }
+        return new Expr\ClassConstFetch(new Name\FullyQualified($declaringClass), new Node\Identifier('class'));
     }
 
     /**
