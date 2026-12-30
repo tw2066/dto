@@ -50,6 +50,7 @@ use ReflectionClass;
 use ReflectionIntersectionType;
 use ReflectionMethod;
 use ReflectionNamedType;
+use ReflectionObject;
 use ReflectionProperty;
 use ReflectionType;
 use ReflectionUnionType;
@@ -644,16 +645,18 @@ class JsonMapper
                     $type = $property->phpSimpleType;
                 }
             }
+            [$setHookExtraTypes, $setHookAllowsNull] = $this->resolveWidenedSetHookTypes($accessor);
             $fields[$index] = [
                 'name' => $fieldName,
                 'primaryKey' => $fieldName,
                 'property' => $property,
                 'accessor' => $accessor,
                 'type' => $type,
-                'nullable' => $nullable,
+                'nullable' => $nullable || $setHookAllowsNull,
                 'simple' => $type !== null && $this->isSimpleType($type),
                 'flat' => $type !== null && $this->isFlatType($type),
                 'variadic' => $accessor !== null && $this->hasVariadicArrayType($accessor),
+                'setHookExtraTypes' => $setHookExtraTypes,
             ];
             $this->registerDirectKey($keyMap, $fields, $fieldName, $index, $className);
 
@@ -752,10 +755,10 @@ class JsonMapper
         }
 
         if ($rprop !== null) {
-            if ($rprop->isStatic() || $rprop->isReadOnly()) {
+            if ($rprop->isStatic() || $rprop->isReadOnly() || DtoCommon::isReadOnlyVirtualProperty($rprop)) {
                 return [true, null, null, false];
             }
-            if ($rprop->isPublic() || $this->bIgnoreVisibility) {
+            if ($this->isPropertyWritableByVisibility($rprop)) {
                 $docblock = $rprop->getDocComment();
                 if ($docblock === false && $class->hasMethod('__construct')) {
                     $docblock = $class->getMethod('__construct')->getDocComment();
@@ -906,6 +909,12 @@ class JsonMapper
         $isSimple = $hasClassConfig ? $this->isSimpleType($type) : $field['simple'];
         $isFlat = $hasClassConfig ? $this->isFlatType($type) : $field['flat'];
         if (! $isSimple && $this->isObjectOfSameType($type, $jvalue)) {
+            $this->setProperty($object, $accessor, $jvalue);
+            return;
+        }
+        if ($field['setHookExtraTypes'] !== null
+            && $this->matchesWidenedSetHookValue($field['setHookExtraTypes'], $type, $isSimple, $isFlat, $jvalue)
+        ) {
             $this->setProperty($object, $accessor, $jvalue);
             return;
         }
@@ -1199,14 +1208,181 @@ class JsonMapper
             return iterator_to_array($data);
         }
         if (is_object($data)) {
-            return get_object_vars($data);
+            if (PHP_VERSION_ID < 80400) {
+                return get_object_vars($data);
+            }
+            try {
+                return get_object_vars($data);
+            } catch (Error $exception) {
+                if (! str_contains($exception->getMessage(), ' must not be accessed before initialization')) {
+                    throw $exception;
+                }
+                return $this->extractReadableObjectVars($data);
+            }
         }
         throw new DtoException("Class: {$className} - data must be object or array");
+    }
+
+    /**
+     * PHP 8.4 冷路径回退：当源对象含未初始化 backed get-hook 属性导致 get_object_vars() 抛错时，
+     * 逐个读取 public 非静态、非虚拟只写属性，仅跳过触发自身未初始化 Error 的属性，
+     * 保持与普通未初始化属性被 get_object_vars() 静默跳过一致的语义。
+     */
+    private function extractReadableObjectVars(object $data): array
+    {
+        $result = [];
+        $ro = new ReflectionObject($data);
+        foreach ($ro->getProperties(ReflectionProperty::IS_PUBLIC) as $property) {
+            if ($property->isStatic() || DtoCommon::isWriteOnlyVirtualProperty($property)) {
+                continue;
+            }
+            $name = $property->getName();
+            if (! DtoCommon::hasGetHook($property) && ! $property->isInitialized($data)) {
+                continue;
+            }
+            try {
+                $result[$name] = $property->getValue($data);
+            } catch (Error $exception) {
+                $declaringClass = $property->getDeclaringClass()->getName();
+                $expected = 'Typed property ' . $declaringClass . '::$' . $name . ' must not be accessed before initialization';
+                if ($exception->getMessage() === $expected) {
+                    continue;
+                }
+                throw $exception;
+            }
+        }
+        return $result;
+    }
+
+    /**
+     * 提取 PHP 8.4 set hook 相对属性原生类型拓宽出的额外参数类型（例如 array 属性配 set(array|string $v)）。
+     *
+     * @return array{0: ?array<int, string>, 1: bool} [拓宽出的额外类型列表, set hook 是否允许 null]
+     */
+    private function resolveWidenedSetHookTypes(ReflectionMethod|ReflectionProperty|null $accessor): array
+    {
+        if (PHP_VERSION_ID < 80400 || ! $accessor instanceof ReflectionProperty) {
+            return [null, false];
+        }
+        $setHook = $accessor->getHooks()['set'] ?? null;
+        if ($setHook === null) {
+            return [null, false];
+        }
+        $param = $setHook->getParameters()[0] ?? null;
+        if ($param === null) {
+            return [null, false];
+        }
+        $paramType = $param->getType();
+        $propType = $accessor->getType();
+        if ($paramType === null) {
+            return $propType !== null ? [['mixed'], true] : [null, false];
+        }
+        $declaringClass = $accessor->getDeclaringClass();
+        $paramMembers = $this->extractReflectionTypeMembers($paramType, $declaringClass);
+        $propMembers = $propType !== null ? $this->extractReflectionTypeMembers($propType, $declaringClass) : [];
+        $extra = array_values(array_diff($paramMembers, $propMembers));
+        return [$extra === [] ? null : $extra, $param->allowsNull()];
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private function extractReflectionTypeMembers(ReflectionType $type, ReflectionClass $declaringClass): array
+    {
+        if ($type instanceof ReflectionNamedType) {
+            $name = $this->stringifyReflectionType($type, $declaringClass);
+            return $name === '' || $name === 'null' ? [] : [$name];
+        }
+        if ($type instanceof ReflectionUnionType) {
+            $members = [];
+            foreach ($type->getTypes() as $member) {
+                foreach ($this->extractReflectionTypeMembers($member, $declaringClass) as $name) {
+                    $members[] = $name;
+                }
+            }
+            return array_values(array_unique($members));
+        }
+        return [];
+    }
+
+    /**
+     * 判断输入值是否命中 set hook 拓宽出来的额外类型，若命中则放行交由 PHP 原生 set hook 转换。
+     *
+     * @param array<int, string> $extraTypes
+     */
+    private function matchesWidenedSetHookValue(
+        array $extraTypes,
+        string $primaryType,
+        bool $isSimple,
+        bool $isFlat,
+        mixed $value,
+    ): bool {
+        foreach ($extraTypes as $extraType) {
+            if ($extraType === 'mixed') {
+                if ($this->isArrayOfType($primaryType) || $primaryType === 'array') {
+                    if (! is_array($value) && ! is_object($value)) {
+                        return true;
+                    }
+                } elseif ($isFlat) {
+                    if (! $this->isFlatType(gettype($value))) {
+                        return true;
+                    }
+                } elseif (! $isSimple && $this->isFlatType(gettype($value))) {
+                    return true;
+                }
+                continue;
+            }
+            if ($extraType === 'string' && is_string($value)) {
+                return true;
+            }
+            if ($extraType === 'int' && is_int($value)) {
+                return true;
+            }
+            if ($extraType === 'float' && (is_float($value) || is_int($value))) {
+                return true;
+            }
+            if ($extraType === 'bool' && is_bool($value)) {
+                return true;
+            }
+            if ($extraType === 'true' && $value === true) {
+                return true;
+            }
+            if ($extraType === 'false' && $value === false) {
+                return true;
+            }
+            if ($extraType === 'array' && is_array($value)) {
+                return true;
+            }
+            if ($extraType === 'iterable' && (is_array($value) || $value instanceof Traversable)) {
+                return true;
+            }
+            if ($extraType === 'object' && is_object($value)) {
+                return true;
+            }
+            if (str_starts_with($extraType, '\\') && is_object($value) && is_a($value, $extraType)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private function getPropertyManager(): PropertyManager
     {
         return $this->propertyManager ??= new PropertyManager(new DtoCommon(), new PropertyEnum());
+    }
+
+    /**
+     * 判断属性是否允许按可见性写入（兼容 PHP 8.4 非对称可见性 private(set)/protected(set)）。
+     */
+    private function isPropertyWritableByVisibility(ReflectionProperty $property): bool
+    {
+        if ($this->bIgnoreVisibility) {
+            return true;
+        }
+        if (! $property->isPublic()) {
+            return false;
+        }
+        return ! DtoCommon::isAsymmetricNonPublicSet($property);
     }
 
     /**
@@ -1288,8 +1464,17 @@ class JsonMapper
         $class = $rc;
         do {
             foreach ($class->getProperties() as $property) {
-                if (! isset($properties[$property->getName()])) {
-                    $properties[$property->getName()] = $property;
+                $propName = $property->getName();
+                if (! isset($properties[$propName])) {
+                    // PHP 8.4 继承自父类的 private(set) 属性在子类 getProperties() 中绑定的是子类作用域，
+                    // bIgnoreVisibility=true 时 setValue() 会报 scope Error，必须取声明类作用域的 ReflectionProperty。
+                    if (PHP_VERSION_ID >= 80400
+                        && $property->isPrivateSet()
+                        && $property->getDeclaringClass()->getName() !== $class->getName()
+                    ) {
+                        $property = $property->getDeclaringClass()->getProperty($propName);
+                    }
+                    $properties[$propName] = $property;
                 }
             }
         } while ($class = $class->getParentClass());

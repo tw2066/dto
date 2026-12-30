@@ -203,7 +203,13 @@ class PropertyManager
                 $property->typeDeclared = $typeDeclared;
                 $inheritedPrivate = $reflectionProperty->isPrivate()
                     && $reflectionProperty->getDeclaringClass()->getName() !== $className;
-                $this->setProperty($className, $fieldName, $property, $inheritedPrivate);
+                $skipNestedValidation = $inheritedPrivate
+                    || ($accessor === null && (
+                        $reflectionProperty->isReadOnly()
+                        || DtoCommon::isReadOnlyVirtualProperty($reflectionProperty)
+                        || DtoCommon::isAsymmetricNonPublicSet($reflectionProperty)
+                    ));
+                $this->setProperty($className, $fieldName, $property, $skipNestedValidation);
             }
             // 元数据全部填充完成后才发布，其他协程见到的内容始终完整。
             self::$scannedClasses[$className] = true;
@@ -216,10 +222,10 @@ class PropertyManager
         }
     }
 
-    private function setProperty(string $className, string $fieldName, Property $property, bool $inheritedPrivate): void
+    private function setProperty(string $className, string $fieldName, Property $property, bool $skipNestedValidation): void
     {
-        // 父类 private 仅为 bIgnoreVisibility 映射保留，不参与子类递归校验。
-        if (! $property->isSimpleType && ! $inheritedPrivate) {
+        // 父类 private、readonly、PHP 8.4 不可写虚拟只读与无 setter 的非对称可见性属性不参与请求体递归校验，仍保留完整元数据。
+        if (! $property->isSimpleType && ! $skipNestedValidation) {
             static::$notSimpleClass[$className][$fieldName] = $property;
         }
         static::$content[$className][$fieldName] = $property;

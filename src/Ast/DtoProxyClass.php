@@ -9,6 +9,7 @@ use Hyperf\Di\ReflectionManager;
 use Hyperf\Di\ScanHandler\ScanHandlerInterface;
 use Hyperf\DTO\Annotation\Dto;
 use Hyperf\DTO\Annotation\JSONField;
+use Hyperf\DTO\DtoCommon;
 use Hyperf\DTO\DtoConfig;
 use Hyperf\DTO\Exception\DtoException;
 use Hyperf\Stringable\Str;
@@ -153,6 +154,10 @@ class DtoProxyClass
                 $propertyInfo = new PropertyInfo();
                 $propertyName = $property->name;
                 $propertyInfo->propertyName = $propertyName;
+                $propertyInfo->isVirtual = DtoCommon::isVirtualProperty($property);
+                $propertyInfo->hasGetHook = DtoCommon::hasGetHook($property);
+                $propertyInfo->declaringClass = $property->getDeclaringClass()->getName();
+                $propertyInfo->hasDefaultValue = $property->hasDefaultValue();
 
                 $getMethodName = \Hyperf\Support\getter($property->name);
                 if ($rc->hasMethod($getMethodName)) {
@@ -165,6 +170,10 @@ class DtoProxyClass
                         $propertyInfo->alias = $JSONField->name;
                     }
                 } elseif (! $property->isPublic()) {
+                    $propertyInfo->isJsonSerialize = false;
+                }
+                if (! $propertyInfo->getMethodName && DtoCommon::isWriteOnlyVirtualProperty($property)) {
+                    // PHP 8.4 虚拟只写属性（仅 set hook）无 getter 时不可读取，跳过 jsonSerialize 避免 write-only Error。
                     $propertyInfo->isJsonSerialize = false;
                 }
                 $propertyInfo->jsonArrKey = $propertyName;

@@ -28,6 +28,8 @@ A Data Transfer Object (DTO) mapping and validation library for the [Hyperf](htt
 - (Optional) hyperf/validation - data validation
 - (Optional) symfony/serializer + symfony/property-access - RPC object serialization
 
+> **PHP 8.4 Property Hooks Note**: Using PHP 8.4 Property Hooks and asymmetric visibility in DTOs (including `#[Dto]` / `#[JSONField]` proxy generation and Hyperf annotation scanning) requires `nikic/php-parser ^5.6`, and is **only supported on Hyperf 3.2+** (Hyperf 3.1 uses `nikic/php-parser 4.x`, which cannot parse Property Hooks syntax).
+
 ## 📦 Installation
 
 ```bash
