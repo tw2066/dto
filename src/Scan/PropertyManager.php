@@ -205,7 +205,8 @@ class PropertyManager
                     && $reflectionProperty->getDeclaringClass()->getName() !== $className;
                 $skipNestedValidation = $inheritedPrivate
                     || ($accessor === null && (
-                        DtoCommon::isReadOnlyVirtualProperty($reflectionProperty)
+                        $reflectionProperty->isReadOnly()
+                        || DtoCommon::isReadOnlyVirtualProperty($reflectionProperty)
                         || DtoCommon::isAsymmetricNonPublicSet($reflectionProperty)
                     ));
                 $this->setProperty($className, $fieldName, $property, $skipNestedValidation);
@@ -223,7 +224,7 @@ class PropertyManager
 
     private function setProperty(string $className, string $fieldName, Property $property, bool $skipNestedValidation): void
     {
-        // 父类 private、PHP 8.4 不可写虚拟只读属性与无 setter 的非对称可见性属性不参与请求体递归校验，仍保留完整属性元数据。
+        // 父类 private、readonly、PHP 8.4 不可写虚拟只读与无 setter 的非对称可见性属性不参与请求体递归校验，仍保留完整元数据。
         if (! $property->isSimpleType && ! $skipNestedValidation) {
             static::$notSimpleClass[$className][$fieldName] = $property;
         }

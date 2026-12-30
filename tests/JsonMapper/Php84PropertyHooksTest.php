@@ -205,9 +205,9 @@ PHP;
         $ast = $traverser->traverse($ast);
         $output = (new Standard(['shortArraySyntax' => true]))->prettyPrintFile($ast);
 
-        // backed get-hook 无默认值属性生成 readHookedProperty 安全读取，普通属性保持轻量 ?? 表达式
+        // backed get-hook 无默认值属性生成 readHookedProperty 安全读取（传入 $this 动态匹配声明类），普通属性保持轻量 ?? 表达式
         $this->assertStringContainsString(
-            "\\Hyperf\\DTO\\DtoCommon::readHookedProperty(fn() => \$this->hooked, self::class, 'hooked', '')",
+            "\\Hyperf\\DTO\\DtoCommon::readHookedProperty(fn() => \$this->hooked, \$this, 'hooked', '')",
             $output
         );
         $this->assertStringContainsString("'plain' => \$this->plain ?? ''", $output);
@@ -322,7 +322,7 @@ PHP;
         $traverser->addVisitor(new DtoVisitor($proxyChild, ['name' => $info], true, 0));
         $output = (new Standard(['shortArraySyntax' => true]))->prettyPrintFile($traverser->traverse($ast));
 
-        $this->assertStringContainsString("readHookedProperty(fn() => \$this->name, self::class, 'name', '')", $output);
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->name, \$this, 'name', '')", $output);
 
         // 去掉已定义的父类后加载代理子类，未初始化时安全回退、赋值后走 parent get hook
         $output = preg_replace('/^<\?php\s*/', '', $output);
@@ -432,12 +432,11 @@ PHP;
         $this->assertFileExists($proxyFile);
         $proxyCode = (string) file_get_contents($proxyFile);
 
-        // 继承自父类的 backed get-hook：按父类声明类精确匹配；trait 属性：声明类即当前类
-        $parentClass = '\\' . Php84ProxyHooksDto::class . '::class';
-        $this->assertStringContainsString("readHookedProperty(fn() => \$this->name, {$parentClass}, 'name', null)", $proxyCode);
-        $this->assertStringContainsString("readHookedProperty(fn() => \$this->unionBacked, {$parentClass}, 'unionBacked', null)", $proxyCode);
-        $this->assertStringContainsString("readHookedProperty(fn() => \$this->condGet, {$parentClass}, 'condGet', null)", $proxyCode);
-        $this->assertStringContainsString("readHookedProperty(fn() => \$this->traitName, self::class, 'traitName', null)", $proxyCode);
+        // 继承自父类/trait 的 backed get-hook 统一传入 $this 在冷路径动态匹配声明类
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->name, \$this, 'name', null)", $proxyCode);
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->unionBacked, \$this, 'unionBacked', null)", $proxyCode);
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->condGet, \$this, 'condGet', null)", $proxyCode);
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->traitName, \$this, 'traitName', null)", $proxyCode);
         // 有默认值 / 虚拟 / 无 get hook 的继承属性及自身普通属性保持 ?? 轻量表达式
         $this->assertStringContainsString("'first' => \$this->first ?? null", $proxyCode);
         $this->assertStringContainsString("'full' => \$this->full ?? null", $proxyCode);
@@ -514,8 +513,8 @@ PHP;
         $this->assertStringNotContainsString("'write_only_input' =>", $proxyCode);
         $this->assertStringNotContainsString('$this->virtualWriteOnly', $proxyCode);
         $this->assertStringContainsString("'display_name' =>", $proxyCode);
-        $this->assertStringContainsString("readHookedProperty(fn() => \$this->name, self::class, 'name', '')", $proxyCode);
-        $this->assertStringContainsString("readHookedProperty(fn() => \$this->unionBacked, self::class, 'unionBacked', null)", $proxyCode);
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->name, \$this, 'name', '')", $proxyCode);
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->unionBacked, \$this, 'unionBacked', null)", $proxyCode);
         $this->assertStringNotContainsString('readHookedProperty(fn() => $this->first', $proxyCode);
 
         // 加载为独立类名实测 json_encode() 运行时行为
@@ -577,6 +576,306 @@ PHP;
         ], $decodedMapped);
     }
 
+    public function testInheritedPrivateSetPropertyWritableWhenIgnoreVisibilityIsTrue(): void
+    {
+        $this->requirePhp84Fixtures();
+
+        $suffix = bin2hex(random_bytes(4));
+        $parent = 'InheritedPrivSetParent_' . $suffix;
+        $child = 'InheritedPrivSetChild_' . $suffix;
+        eval(<<<PHP
+            namespace HyperfTest\\DTO\\JsonMapper\\Runtime;
+            class {$parent} {
+                public private(set) string \$pubPrivSet = 'init-pub';
+                protected private(set) string \$protPrivSet = 'init-prot';
+                public function readProt(): string { return \$this->protPrivSet; }
+            }
+            class {$child} extends {$parent} {}
+            PHP);
+        $childFqcn = 'HyperfTest\DTO\JsonMapper\Runtime\\' . $child;
+
+        // 默认 bIgnoreVisibility = false 时仍保护 private(set) 不被覆写
+        $strictMapper = new JsonMapper();
+        $strictMapper->bEnforceMapType = false;
+        $strictDto = $strictMapper->simpleMap([
+            'pubPrivSet' => 'blocked',
+            'protPrivSet' => 'blocked',
+        ], new $childFqcn());
+        $this->assertSame('init-pub', $strictDto->pubPrivSet);
+        $this->assertSame('init-prot', $strictDto->readProt());
+
+        // 开启 bIgnoreVisibility = true 时使用声明类作用域的 ReflectionProperty 写入，不再抛 scope Error
+        $ignoreMapper = new JsonMapper();
+        $ignoreMapper->bEnforceMapType = false;
+        $ignoreMapper->bIgnoreVisibility = true;
+        $dto = $ignoreMapper->simpleMap([
+            'pubPrivSet' => 'updated-pub',
+            'protPrivSet' => 'updated-prot',
+        ], new $childFqcn());
+        $this->assertSame('updated-pub', $dto->pubPrivSet);
+        $this->assertSame('updated-prot', $dto->readProt());
+    }
+
+    public function testChildOverridingOnlySetHookStillGetsReadHookedPropertyGuard(): void
+    {
+        if (PHP_VERSION_ID < 80400 || ! class_exists(PropertyHook::class)) {
+            $this->markTestSkipped('PHP 8.4+ and nikic/php-parser ^5.6 are required for set-only hook override test.');
+        }
+
+        $suffix = bin2hex(random_bytes(4));
+        $base = 'SetOverrideBase_' . $suffix;
+        $child = 'SetOverrideChild_' . $suffix;
+        $code = <<<PHP
+            <?php
+            namespace HyperfTest\\DTO\\JsonMapper\\Runtime;
+            class {$base} {
+                public string \$name { get => \$this->name; }
+            }
+            class {$child} extends {$base} {
+                public string \$name { set => trim(\$value); }
+            }
+            PHP;
+        eval(substr($code, 5));
+        $childFqcn = 'HyperfTest\DTO\JsonMapper\Runtime\\' . $child;
+        $rp = new ReflectionProperty($childFqcn, 'name');
+
+        $info = new PropertyInfo();
+        $info->propertyName = 'name';
+        $info->jsonArrKey = 'name';
+        $info->isVirtual = DtoCommon::isVirtualProperty($rp);
+        $info->hasGetHook = DtoCommon::hasGetHook($rp);
+
+        $proxyChild = $child . '_Proxy';
+        $proxyCode = str_replace("class {$child} ", "class {$proxyChild} ", $code);
+        $ast = (new ParserFactory())->createForNewestSupportedVersion()->parse($proxyCode);
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor(new DtoVisitor($proxyChild, ['name' => $info], true, 0));
+        $output = (new Standard(['shortArraySyntax' => true]))->prettyPrintFile($traverser->traverse($ast));
+
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->name, \$this, 'name', '')", $output);
+
+        $output = preg_replace('/^<\?php\s*/', '', $output);
+        $output = preg_replace('/class ' . $base . '\s*\{.*?\}\s*(?=class )/s', '', $output);
+        eval($output);
+        $proxyFqcn = 'HyperfTest\DTO\JsonMapper\Runtime\\' . $proxyChild;
+        $obj = new $proxyFqcn();
+        $this->assertSame(['name' => ''], $obj->jsonSerialize());
+        $obj->name = '  alice  ';
+        $this->assertSame(['name' => 'alice'], $obj->jsonSerialize());
+    }
+
+    public function testPromotedBackedGetHookWithDefaultsSurvivesWithoutConstructor(): void
+    {
+        if (PHP_VERSION_ID < 80400 || ! class_exists(PropertyHook::class)) {
+            $this->markTestSkipped('PHP 8.4+ and nikic/php-parser ^5.6 are required for promoted hooks test.');
+        }
+
+        $suffix = bin2hex(random_bytes(4));
+        $cls = 'PromotedHookDto_' . $suffix;
+        $code = <<<PHP
+            <?php
+            namespace HyperfTest\\DTO\\JsonMapper\\Runtime;
+            class {$cls} {
+                public int \$id = 0;
+                public function __construct(
+                    int \$req,
+                    public string \$withParamDefault = 'def' { get => \$this->withParamDefault; set => trim(\$value); },
+                    public string \$injectedDefault { get => \$this->injectedDefault; set => trim(\$value); },
+                ) {
+                    \$this->id = \$req;
+                }
+            }
+            PHP;
+        $props = [];
+        foreach (['id', 'withParamDefault', 'injectedDefault'] as $name) {
+            $info = new PropertyInfo();
+            $info->propertyName = $name;
+            $info->jsonArrKey = $name;
+            $props[$name] = $info;
+        }
+        $ast = (new ParserFactory())->createForNewestSupportedVersion()->parse($code);
+        $traverser = new NodeTraverser();
+        // level = 1 会给 injectedDefault 注入参数默认值 = ''，但跳过构造器时底层仍未初始化
+        $traverser->addVisitor(new DtoVisitor($cls, $props, true, 1));
+        $output = (new Standard(['shortArraySyntax' => true]))->prettyPrintFile($traverser->traverse($ast));
+
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->withParamDefault, \$this, 'withParamDefault', '')", $output);
+        $this->assertStringContainsString("readHookedProperty(fn() => \$this->injectedDefault, \$this, 'injectedDefault', '')", $output);
+
+        eval(preg_replace('/^<\?php\s*/', '', $output));
+        $fqcn = 'HyperfTest\DTO\JsonMapper\Runtime\\' . $cls;
+
+        // 构造器含非 promoted 必填参数 $req，JsonMapper 走 newInstanceWithoutConstructor()，未传入的 promoted hook 字段不能崩溃
+        $mapper = new JsonMapper();
+        $mapper->bEnforceMapType = false;
+        $mapped = $mapper->simpleMap(['id' => 7], $fqcn);
+        $this->assertSame([
+            'id' => 7,
+            'withParamDefault' => '',
+            'injectedDefault' => '',
+        ], $mapped->jsonSerialize());
+    }
+
+    public function testUnannotatedSubclassOverridingHookReusesParentProxyJsonSerialize(): void
+    {
+        if (PHP_VERSION_ID < 80400 || ! class_exists(PropertyHook::class)) {
+            $this->markTestSkipped('PHP 8.4+ and nikic/php-parser ^5.6 are required for subclass reusing parent proxy test.');
+        }
+
+        $suffix = bin2hex(random_bytes(4));
+        $parent = 'ProxyReuseParent_' . $suffix;
+        $sub = 'ProxyReuseSub_' . $suffix;
+        $parentCode = <<<PHP
+            <?php
+            namespace HyperfTest\\DTO\\JsonMapper\\Runtime;
+            class {$parent} {
+                public string \$name { get => \$this->name; set => trim(\$value); }
+            }
+            PHP;
+        $info = new PropertyInfo();
+        $info->propertyName = 'name';
+        $info->jsonArrKey = 'name';
+        $ast = (new ParserFactory())->createForNewestSupportedVersion()->parse($parentCode);
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor(new DtoVisitor($parent, ['name' => $info], true, 0));
+        $parentProxy = (new Standard(['shortArraySyntax' => true]))->prettyPrintFile($traverser->traverse($ast));
+
+        eval(preg_replace('/^<\?php\s*/', '', $parentProxy));
+        eval(<<<PHP
+            namespace HyperfTest\\DTO\\JsonMapper\\Runtime;
+            class {$sub} extends {$parent} {
+                public string \$name { get => strtoupper(parent::\$name::get()); }
+            }
+            PHP);
+
+        $subFqcn = 'HyperfTest\DTO\JsonMapper\Runtime\\' . $sub;
+        $obj = new $subFqcn();
+        // 未标 #[Dto] 的子类复用父类 jsonSerialize()，冷路径动态取声明类 $subFqcn 精确捕获未初始化 Error
+        $this->assertSame(['name' => ''], $obj->jsonSerialize());
+        $obj->name = '  hi  ';
+        $this->assertSame(['name' => 'HI'], $obj->jsonSerialize());
+    }
+
+    public function testInputArraySkipsUninitializedBackedGetHookOnSourceObject(): void
+    {
+        $this->requirePhp84Fixtures();
+
+        $suffix = bin2hex(random_bytes(4));
+        $srcCls = 'HookSourceObj_' . $suffix;
+        $dstCls = 'HookTargetObj_' . $suffix;
+        eval(<<<PHP
+            namespace HyperfTest\\DTO\\JsonMapper\\Runtime;
+            class {$srcCls} {
+                public string \$plainUninit;
+                public string \$initialized = 'ok';
+                public string \$uninitHook { get => \$this->uninitHook; set => trim(\$value); }
+                public string \$constHook { get => 'from-hook'; set { \$this->constHook = \$value; } }
+                public string \$writeOnly { set { \$this->initialized = \$value; } }
+            }
+            class {$dstCls} {
+                public string \$initialized = '';
+                public string \$uninitHook = 'keep-default';
+                public string \$constHook = '';
+            }
+            PHP);
+
+        $srcFqcn = 'HyperfTest\DTO\JsonMapper\Runtime\\' . $srcCls;
+        $dstFqcn = 'HyperfTest\DTO\JsonMapper\Runtime\\' . $dstCls;
+
+        $mapper = new JsonMapper();
+        $mapper->bEnforceMapType = false;
+        $dst = $mapper->simpleMap(new $srcFqcn(), new $dstFqcn());
+
+        $this->assertSame('ok', $dst->initialized);
+        $this->assertSame('keep-default', $dst->uninitHook);
+        $this->assertSame('from-hook', $dst->constHook);
+    }
+
+    public function testWidenedSetHookParameterTypesAreAcceptedWhilePreservingPrimaryMapping(): void
+    {
+        $this->requirePhp84Fixtures();
+
+        $suffix = bin2hex(random_bytes(4));
+        $itemCls = 'WidenedHookItem_' . $suffix;
+        $dtoCls = 'WidenedHookDto_' . $suffix;
+        eval(<<<PHP
+            namespace HyperfTest\\DTO\\JsonMapper\\Runtime;
+            use DateTimeImmutable;
+            class {$itemCls} {
+                public string \$city = '';
+            }
+            class {$dtoCls} {
+                /** @var {$itemCls}[] */
+                public array \$items = [] {
+                    set(array|string \$value) => is_string(\$value)
+                        ? array_map(static function (string \$c): {$itemCls} {
+                            \$i = new {$itemCls}();
+                            \$i->city = \$c;
+                            return \$i;
+                        }, explode(',', \$value))
+                        : \$value;
+                }
+                public DateTimeImmutable \$createdAt {
+                    set(DateTimeImmutable|string \$value) => is_string(\$value) ? new DateTimeImmutable(\$value) : \$value;
+                }
+                public string \$label = '' {
+                    set(mixed \$value) => is_array(\$value) ? (string) json_encode(\$value) : (string) \$value;
+                }
+                public string \$nullableViaSet = 'init' {
+                    set(?string \$value) => \$value ?? 'empty';
+                }
+            }
+            PHP);
+
+        $itemFqcn = 'HyperfTest\DTO\JsonMapper\Runtime\\' . $itemCls;
+        $dtoFqcn = 'HyperfTest\DTO\JsonMapper\Runtime\\' . $dtoCls;
+
+        $mapper = new JsonMapper();
+        $mapper->bEnforceMapType = false;
+        // 1. 传入拓宽类型：字符串 -> items / createdAt，数组 -> label，null -> nullableViaSet（即使 bStrictNullTypes=true）
+        $dto1 = $mapper->simpleMap([
+            'items' => 'Chengdu,Beijing',
+            'createdAt' => '2026-01-02',
+            'label' => ['k' => 1],
+            'nullableViaSet' => null,
+        ], new $dtoFqcn());
+
+        $this->assertCount(2, $dto1->items);
+        $this->assertInstanceOf($itemFqcn, $dto1->items[0]);
+        $this->assertSame('Chengdu', $dto1->items[0]->city);
+        $this->assertSame('Beijing', $dto1->items[1]->city);
+        $this->assertInstanceOf(\DateTimeImmutable::class, $dto1->createdAt);
+        $this->assertSame('2026-01-02', $dto1->createdAt->format('Y-m-d'));
+        $this->assertSame('{"k":1}', $dto1->label);
+        $this->assertSame('empty', $dto1->nullableViaSet);
+
+        // 2. 传入主类型数组时，仍保留 ItemDto[] 正常递归映射
+        $dto2 = $mapper->simpleMap([
+            'items' => [['city' => 'Shanghai']],
+        ], new $dtoFqcn());
+        $this->assertInstanceOf($itemFqcn, $dto2->items[0]);
+        $this->assertSame('Shanghai', $dto2->items[0]->city);
+
+        // 3. 传入既不匹配主类型也不在拓宽集合中的类型仍抛 MappingException
+        $this->expectException(\Hyperf\DTO\Exception\MappingException::class);
+        $mapper->simpleMap(['items' => 123], new $dtoFqcn());
+    }
+
+    public function testPublicReadonlyBehaviorIsConsistentAcrossPhpVersions(): void
+    {
+        $rc = new ReflectionClass(ReadonlyCrossVersionHolderDto::class);
+        // PHP 8.4 中普通 public readonly 隐式带 protected(set)，isAsymmetricNonPublicSet 必须返回 false 与 8.1~8.3 一致
+        $this->assertFalse(DtoCommon::isAsymmetricNonPublicSet($rc->getProperty('child')));
+
+        $propertyManager = new PropertyManager(new DtoCommon(), new PropertyEnum());
+        $all = $propertyManager->getPropertyByClass(ReadonlyCrossVersionHolderDto::class);
+        $notSimple = $propertyManager->getPropertyAndNotSimpleType(ReadonlyCrossVersionHolderDto::class);
+
+        $this->assertArrayHasKey('child', $all);
+        $this->assertArrayNotHasKey('child', $notSimple);
+        $this->assertArrayHasKey('writable', $notSimple);
+    }
+
     private function requirePhp84Fixtures(): void
     {
         if (PHP_VERSION_ID < 80400) {
@@ -608,4 +907,16 @@ PHP;
 
         return new DtoValidation($propertyManager, new ValidationManager());
     }
+}
+
+class ReadonlyCrossVersionChildDto
+{
+    public string $title = '';
+}
+
+class ReadonlyCrossVersionHolderDto
+{
+    public readonly ReadonlyCrossVersionChildDto $child;
+
+    public ReadonlyCrossVersionChildDto $writable;
 }

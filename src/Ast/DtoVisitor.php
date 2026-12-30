@@ -92,22 +92,28 @@ class DtoVisitor extends NodeVisitorAbstract
         }
 
         // 带可见性修饰符的构造器参数即 promoted 属性。
-        if ($node instanceof Node\Param && $node->flags !== 0 && $node->var instanceof Expr\Variable && is_string($node->var->name)) {
-            $this->declaredPropertyNames[$node->var->name] = true;
-        }
         if ($node instanceof Node\Param && $node->flags !== 0 && $node->var instanceof Expr\Variable
-            && is_string($node->var->name) && empty($node->default)) {
+            && is_string($node->var->name)) {
             $propName = $node->var->name;
-            $hasHooks = $this->hasPropertyHooks($node);
-            $isVirtual = $this->isVirtualPropertyNode($node, $propName);
-            $canInjectDefault = ! $isVirtual;
-            $canRewriteToNullable = $canInjectDefault && ! $hasHooks;
-            $default = $this->createDefaultValue($node, $propName, $canRewriteToNullable);
-            if ($this->dtoDefaultValueLevel > 0 && $canInjectDefault && $default !== null) {
-                $node->default = $default;
-            }
+            $this->declaredPropertyNames[$propName] = true;
             if (empty($node->default)) {
-                $this->recordInitGuardIfNeeded($node, $propName);
+                $hasHooks = $this->hasPropertyHooks($node);
+                $isVirtual = $this->isVirtualPropertyNode($node, $propName);
+                $canInjectDefault = ! $isVirtual;
+                $canRewriteToNullable = $canInjectDefault && ! $hasHooks;
+                $default = $this->createDefaultValue($node, $propName, $canRewriteToNullable);
+                if ($this->dtoDefaultValueLevel > 0 && $canInjectDefault && $default !== null) {
+                    $node->default = $default;
+                }
+            }
+            // Promoted 属性的参数默认值不是类属性默认值（ReflectionProperty::hasDefaultValue() 恒为 false），
+            // newInstanceWithoutConstructor() 跳过构造器时底层存储仍未初始化，
+            // 因此无论参数是否已有/注入默认值，只要是 backed get-hook 都必须登记守卫。
+            $this->recordInitGuardIfNeeded($node, $propName);
+            if (isset($this->propertiesNeedingInitGuard[$propName])
+                && ! array_key_exists($propName, $this->jsonSerializeNotDefaultValue)
+            ) {
+                $this->recordPromotedFallbackDefault($node, $propName);
             }
         }
         return null;
@@ -224,15 +230,15 @@ class DtoVisitor extends NodeVisitorAbstract
                 $value = $this->dataTypeDefaultValue[$dataTypeKey] ?? null;
                 $default = $this->normalizeValue($value);
                 // 无默认值的 backed get-hook 属性由运行时精准捕获当前属性未初始化 Error 并回退默认值，
-                // 完整保留条件式/控制流 get hook 的原生返回值；普通属性保持 ?? 零开销。
-                $guardClass = $this->resolveInitGuardClass($property);
-                if ($guardClass !== null) {
+                // 传入 $this 在异常冷路径动态取真实声明类（兼容子类覆盖 hook 复用父类代理与父类/trait 继承属性）；
+                // 普通属性保持 ?? 零开销。
+                if ($this->needsInitGuard($property)) {
                     $propertyFetch = new Expr\StaticCall(
                         new Name\FullyQualified('Hyperf\DTO\DtoCommon'),
                         new Node\Identifier('readHookedProperty'),
                         [
                             new Node\Arg(new Expr\ArrowFunction(['expr' => $propertyFetch])),
-                            new Node\Arg($guardClass),
+                            new Node\Arg(new Expr\Variable('this')),
                             new Node\Arg(new Node\Scalar\String_($propertyName)),
                             new Node\Arg($default),
                         ]
@@ -287,26 +293,31 @@ class DtoVisitor extends NodeVisitorAbstract
     }
 
     /**
-     * 返回安全读取守卫使用的「属性声明类」表达式（用于精确匹配未初始化 Error），null 表示无需守卫：
-     * - 目标类自身 AST 声明的属性：以 AST 分析结果为准（会考虑已注入的默认值），声明类为 self::class；
+     * 判断属性在 jsonSerialize 中是否需要 readHookedProperty 安全读取守卫：
+     * - 目标类自身 AST 声明的属性：以 AST 分析结果为准（考虑已注入默认值及 promoted 构造器跳过场景）；
      * - 继承自父类或 trait 引入、未在当前类 AST 中重声明的属性：依据反射元数据，
-     *   backed get-hook 且无默认值时守卫；父类属性的未初始化 Error 中类名为父类，trait 属性则为当前类。
+     *   backed get-hook 且无默认值时守卫。
      */
-    private function resolveInitGuardClass(PropertyInfo $property): ?Expr
+    private function needsInitGuard(PropertyInfo $property): bool
     {
         $propertyName = $property->propertyName;
-        $selfClass = new Expr\ClassConstFetch(new Name('self'), new Node\Identifier('class'));
         if (isset($this->declaredPropertyNames[$propertyName])) {
-            return isset($this->propertiesNeedingInitGuard[$propertyName]) ? $selfClass : null;
+            return isset($this->propertiesNeedingInitGuard[$propertyName]);
         }
-        if (! $property->hasGetHook || $property->isVirtual !== false || $property->hasDefaultValue) {
-            return null;
+        return $property->hasGetHook && $property->isVirtual === false && ! $property->hasDefaultValue;
+    }
+
+    /**
+     * 为带参数默认值或经 level >= 1 注入默认值的 promoted backed get-hook 属性记录类型兜底值。
+     */
+    private function recordPromotedFallbackDefault(Node\Param $node, string $propName): void
+    {
+        $type = $node->type;
+        if ($type instanceof Node\Identifier && array_key_exists($type->name, $this->dataTypeDefaultValue)) {
+            $this->jsonSerializeNotDefaultValue[$propName] = $type->name;
+            return;
         }
-        $declaringClass = $property->declaringClass === null ? null : ltrim($property->declaringClass, '\\');
-        if ($declaringClass === null || $declaringClass === ltrim($this->classname, '\\')) {
-            return $selfClass;
-        }
-        return new Expr\ClassConstFetch(new Name\FullyQualified($declaringClass), new Node\Identifier('class'));
+        $this->jsonSerializeNotDefaultValue[$propName] = null;
     }
 
     /**
@@ -350,20 +361,22 @@ class DtoVisitor extends NodeVisitorAbstract
     }
 
     /**
-     * 记录最终仍无默认值、且需要安全读取兜底的 backed get-hook 属性。
+     * 记录最终仍无默认值（或 promoted 跳过构造器可能未初始化）、且需要安全读取兜底的 backed get-hook 属性。
      */
     private function recordInitGuardIfNeeded(Node\Param|Node\Stmt\Property $node, string $propName): void
     {
+        $info = $this->propertyArr[$propName] ?? null;
         if ($this->hasPropertyHooks($node)) {
             /** @var array $hooks */
             $hooks = $node->hooks;
-            if (! $this->isVirtualPropertyNode($node, $propName) && $this->hasGetHookNode($hooks)) {
+            // 子类仅覆盖 set hook 时 AST 中无 get 节点，但反射元数据 $info->hasGetHook 反映继承的 get hook。
+            $hasGetHook = ($info?->hasGetHook ?? false) || $this->hasGetHookNode($hooks);
+            if (! $this->isVirtualPropertyNode($node, $propName) && $hasGetHook) {
                 $this->propertiesNeedingInitGuard[$propName] = true;
             }
             return;
         }
         // 未携带 hooks AST（例如在 php-parser 4.x 下通过 PropertyInfo 直接构造 DtoVisitor）时回退反射元数据。
-        $info = $this->propertyArr[$propName] ?? null;
         if ($info !== null && $info->hasGetHook && $info->isVirtual !== true) {
             $this->propertiesNeedingInitGuard[$propName] = true;
         }

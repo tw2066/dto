@@ -6,6 +6,7 @@ namespace Hyperf\DTO;
 
 use Error;
 use ReflectionClass;
+use ReflectionException;
 use ReflectionMethod;
 use ReflectionParameter;
 use ReflectionProperty;
@@ -58,28 +59,39 @@ class DtoCommon extends JsonMapper
 
     /**
      * PHP 8.4 非对称可见性（public private(set) / protected(set)），默认不允许外部写入。
+     * PHP 8.4 中普通 public readonly 会隐式带有 protected(set)，此处排除 readonly 的隐式 protected(set)，
+     * 保证与 PHP 8.1~8.3 语义一致（显式 public private(set) readonly 仍返回 true）。
      */
     public static function isAsymmetricNonPublicSet(ReflectionProperty $property): bool
     {
         if (PHP_VERSION_ID < 80400) {
             return false;
         }
-        return $property->isPrivateSet() || $property->isProtectedSet();
+        return $property->isPrivateSet() || ($property->isProtectedSet() && ! $property->isReadOnly());
     }
 
     /**
      * 安全读取无默认值的 PHP 8.4 backed get-hook 属性：
-     * 完整保留用户 get hook 自身的计算/控制流返回值，仅在抛出「当前类」当前属性的未初始化 Error 时回退默认值；
+     * 完整保留用户 get hook 自身的计算/控制流返回值，仅在抛出「当前对象该属性声明类」的未初始化 Error 时回退默认值；
      * 其他类同名属性（如 get hook 内读取的嵌套对象）未初始化的 Error 原样抛出，避免掩盖业务缺陷。
      *
-     * @param string $className 声明该属性的类（生成代码中传入 self::class）
+     * @param object|string $target 宿主对象实例（$this）或属性声明类名（向后兼容）
      */
-    public static function readHookedProperty(callable $reader, string $className, string $propertyName, mixed $default): mixed
+    public static function readHookedProperty(callable $reader, object|string $target, string $propertyName, mixed $default): mixed
     {
         try {
             return $reader() ?? $default;
         } catch (Error $exception) {
-            $expected = 'Typed property ' . ltrim($className, '\\') . '::$' . $propertyName . ' must not be accessed before initialization';
+            if (is_object($target)) {
+                try {
+                    $className = (new ReflectionProperty($target, $propertyName))->getDeclaringClass()->getName();
+                } catch (ReflectionException) {
+                    $className = $target::class;
+                }
+            } else {
+                $className = ltrim($target, '\\');
+            }
+            $expected = 'Typed property ' . $className . '::$' . $propertyName . ' must not be accessed before initialization';
             if ($exception->getMessage() === $expected) {
                 return $default;
             }
